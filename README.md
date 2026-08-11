@@ -1,6 +1,6 @@
 # MoviePilot Plugins
 
-MoviePilot plugins by yyhoworks.
+MoviePilot plugins by Felix Yang.
 
 ## CloudStrm
 

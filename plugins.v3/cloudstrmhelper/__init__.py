@@ -71,7 +71,7 @@ class CloudStrmHelper(_PluginBase):
     # 插件版本
     plugin_version = "V1.0"
     # 插件作者
-    plugin_author = "yyhoworks"
+    plugin_author = "Felix Yang"
     # 作者主页
     author_url = "https://github.com/yyhoworks"
     # 插件配置项ID前缀
