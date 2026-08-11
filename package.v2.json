@@ -1,5 +1,5 @@
 {
-  "CloudStrmCompanion": {
+  "CloudStrmHelper": {
     "name": "CloudStrm",
     "description": "Monitor a CD2 mount, generate OpenList STRM files, sync subtitles and sidecar files, then refresh Emby.",
     "labels": "moviepilot",
