@@ -3,11 +3,12 @@
     "name": "CloudStrm",
     "description": "Monitor a CD2-mounted China Mobile cloud disk without an official API, generate OpenList STRM files, sync subtitles and sidecar files, then refresh Emby.",
     "labels": "moviepilot",
-    "version": "V1.4.3",
+    "version": "V1.4.4",
     "icon": "https://raw.githubusercontent.com/yyhoworks/MoviePilot-Plugins/main/icons/cloudstrm.png",
     "author": "Felix Yang",
     "level": 1,
     "history": {
+      "V1.4.4": "Reworked the mapping rules panel into a table layout matching the latest SVG design: aligned columns for category tags, CD2 mount dir / STRM output dir, OpenList cloud dir and format template, a per-rule monitor toggle, plus edit/delete actions.",
       "V1.4.0": "Rebuilt the dashboard to fully match the reference mockup with working controls: staged strategy toggles (realtime watch, scheduled incremental scan, cloud prune), save/discard config flow, mapping rules with delete and pending state, removable extension chips, KPI cards with a persisted prune counter, a bottom-anchored live event terminal, and a new scheduled incremental scan job. Mapping rules are now edited as structured cards in settings, with legacy text configs auto-migrated.",
       "V1.4.3": "Optimized the monitor page and task history: task summaries no longer deep-copy file details, task detail API paginates without loading all items, history keeps full details only for recent tasks and failed records for older tasks, remote mount checks run in a background cache so the page never blocks on WebDAV/FUSE, mapping rules use an explicit add card with fully custom categories, and per-file info logs were reduced to debug level.",
       "V1.3.1": "Refined the CloudStrm dashboard to match the provided SVG mockup: header status bar, 4/8 split layout, KPI mini cards, strategy switches, mapping row cards with hover actions, and a 180px live log terminal.",
