@@ -3,11 +3,12 @@
     "name": "CloudStrm",
     "description": "Monitor a CD2-mounted China Mobile cloud disk without an official API, generate OpenList STRM files, sync subtitles and sidecar files, then refresh Emby.",
     "labels": "moviepilot",
-    "version": "V1.5.7",
+    "version": "V1.5.8",
     "icon": "https://raw.githubusercontent.com/yyhoworks/MoviePilot-Plugins/main/icons/cloudstrm.png",
     "author": "Felix Yang",
     "level": 1,
     "history": {
+      "V1.5.8": "Existing mapping rules are now displayed as fully expanded inline forms, with the reference dark-blue palette, tighter 12px labels, 14px input text, and consistent spacing. The add editor remains on demand.",
       "V1.5.7": "The mapping-rule editor now stays hidden until Add Mapping Rule is clicked. The toolbar button reveals and expands the one blank editor, while existing rules remain separately collapsible.",
       "V1.5.6": "Restored the mapping-rule table and the always-available add editor. The add button now expands the editor using MoviePilot's stable form state handling, and existing rules remain editable and removable before saving.",
       "V1.5.5": "Fixed mapping-rule creation: the add control now inserts a new editable rule row, redundant default add panels were removed, and the mapping editor typography and spacing were refined.",
