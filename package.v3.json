@@ -3,11 +3,12 @@
     "name": "CloudStrm",
     "description": "Monitor a CD2-mounted China Mobile cloud disk without an official API, generate OpenList STRM files, sync subtitles and sidecar files, then refresh Emby.",
     "labels": "moviepilot",
-    "version": "V1.5.3",
+    "version": "V1.5.4",
     "icon": "https://raw.githubusercontent.com/yyhoworks/MoviePilot-Plugins/main/icons/cloudstrm.png",
     "author": "Felix Yang",
     "level": 1,
     "history": {
+      "V1.5.4": "Refined the configuration workflow to match the latest reference: a compact mapping overview precedes one default-open add editor, sidecar and subtitle copying use one unified switch, and low-frequency path, execution, and cleanup options are folded away.",
       "V1.5.3": "Improved the configuration form to match the SVG layout more closely: mapping rules now have a dedicated add editor, existing rules can be marked for deletion and are compacted on save, and the new-rule editor opens by default.",
       "V1.5.2": "Reworked the configuration page around the latest SVG: all workflow sections are visible, mappings render as a compact column summary, and individual rule fields expand only when needed.",
       "V1.5.1": "Fixed the task-page crash caused by a missing pending-deleted-mapping helper. Pending mapping deletions now render safely and preserve duplicate-rule state until configuration is saved.",
