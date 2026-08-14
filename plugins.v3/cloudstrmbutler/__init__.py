@@ -75,7 +75,7 @@ class CloudStrmButler(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/yyhoworks/MoviePilot-Plugins/main/icons/cloudstrm.png"
     # 插件版本
-    plugin_version = "2.1.6"
+    plugin_version = "2.1.7"
     # 插件作者
     plugin_author = "FelixYang"
     # 作者主页
@@ -243,7 +243,7 @@ class CloudStrmButler(_PluginBase):
                     try:
                         self.update_config(normalized)
                     except Exception:
-                        pass
+                        logger.exception("结构化配置规范化写回失败，保留当前配置继续启动")
 
         if migrated:
             self.__update_config()
