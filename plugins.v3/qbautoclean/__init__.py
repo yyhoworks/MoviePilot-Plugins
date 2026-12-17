@@ -1,4 +1,4 @@
-"""QB 自动清理插件：静默删除 qBittorrent 中已完成的任务（仅删任务、保留数据文件），支持 H&R 自动识别与满期清理。
+"""QB 自动清理插件：静默删除 qBittorrent 中已完成的任务（仅删任务、保留数据文件），支持 H&R 自动识别与满期清理、站点打标与孤儿空标签回收。
 
 核心规则（安全优先 / fail-closed）：
 - 仅处理「已完成」（progress >= 1）、非校验/移动/错误状态、且完成时间超过 delay_minutes 的任务；
@@ -6,12 +6,13 @@
 - H&R 识别与保护始终开启，综合三路来源：
   1. MoviePilot v3 DownloadAdded 事件（torrent_info.hit_and_run、种子 labels 或站名/站点域名命中站点规则），先落盘保护再按需补打 qB 标签；
   2. qBittorrent 任务标签（hr_tags）；
-  3. 站点 H&R 考核规则（hr_site_rules），多条规则同时命中须全部满足；
+  3. 站点 H&R 考核规则（hr_site_rules），支持通过 MP3 SitesHelper 反查存量任务中文站名；多条规则同时命中须全部满足；
 - 关闭「启用 H&R 满期清理」时，已识别的 H&R 任务保持永久保护、不自动删除；
 - 开启满期清理后，严格以 qB 真实累计做种时长（seeding_time）+ 安全缓冲（hr_buffer_hours）判定满期，
   可选配合分享率及 Tracker 汇报保底时长；
 - 缺失 seeding_time / 缺失 tags / Tracker 未知或完整 Tracker 拉取失败 / 规则行有误时一律保守跳过；
 - H&R 记录按 `(downloader, hash)` 实例隔离；删除前二次校验最新记录，防止巡检期间并发事件竞态；
+- 可选「自动打站点标签」（实时 + 存量巡检补打，不对本轮待删任务无效打标）与「清理孤儿空标签」（二次回读 qB 全量任务，跳过内置及已配置的受保护标签，演练模式绝不删除）；
 - skip_paused=true 时跳过暂停/停止状态（兼容 qB 4.x paused* 与 5.x stopped*）；
 - 删除仅移除任务本身（delete_file=False），绝不删除数据文件；
 - 静默运行：定时执行仅写插件日志与详情页摘要，不主动推送消息；
@@ -31,6 +32,7 @@ from app.plugins import _PluginBase
 from app.schemas.types import EventType
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
+from app.sdk.network import SitesHelper
 from app.sdk.services import DownloaderHelper
 
 from .hr_rules import (
@@ -41,12 +43,16 @@ from .hr_rules import (
     UNSAFE_STATES,
     HRConfig,
     HRDecision,
+    SiteNameResolver,
+    compute_unused_tags,
     evaluate_hr_status,
     extract_download_added_hr_info,
+    extract_download_added_metadata,
     extract_tags,
     extract_tracker_urls,
     find_config_overlaps,
     format_duration,
+    format_site_tag,
     matches_exclude_domains,
     normalize_bool,
     parse_hr_rules,
@@ -95,19 +101,19 @@ def _lookup_hr_record(
 
 
 class QBAutoClean(_PluginBase):
-    """QB 自动清理插件（支持 H&R 自动识别与满期清理）。"""
+    """QB 自动清理插件（支持 H&R 自动识别与满期清理、站点打标与孤儿空标签回收）。"""
 
     # 插件名称
-    plugin_name = "QB 自动清理"
+    plugin_name = "QB 任务管家"
     # 插件描述
     plugin_desc = (
-        "自动删除 qBittorrent 中已完成的任务（仅删任务、保留数据文件），支持自动识别 H&R 种子并在分享期满后安全清理，"
-        "支持永久豁免标签/站点与执行周期；静默运行不推送消息。"
+        "qBittorrent 一体化任务管家：自动打站点标签、自动识别 H&R 种子并在分享期满后安全清理（仅删任务、保留数据文件）、"
+        "顺手回收孤儿空标签；静默运行不推送消息。"
     )
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/yyhoworks/MoviePilot-Plugins/main/icons/qbautoclean.png"
     # 插件版本
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     # 插件作者
     plugin_author = "Felix Yang"
     # 作者主页
@@ -132,16 +138,72 @@ class QBAutoClean(_PluginBase):
     _dry_run = False
     _hr_config: HRConfig = HRConfig()
     _hr_site_rules_text = ""
+    _site_tag_enabled = False
+    _site_tag_prefix = ""
+    _clean_unused_tags = False
     _config_warnings: List[str] = []
     _records_lock: Optional[threading.Lock] = None
+    _tag_ops_lock: Optional[threading.Lock] = None
+    _recent_tag_timestamps: Optional[Dict[str, float]] = None
+
+    # 近期通过本插件写入 qB 的标签在 10 分钟内绝不被孤儿空标签清理误删
+    _RECENT_TAG_PROTECT_SECONDS = 600.0
+    # 非 H&R 新任务待补站点标签的保留上限（24 小时）
+    _PENDING_SITE_TAG_TTL_SECONDS = 86400.0
 
     def _get_records_lock(self) -> threading.Lock:
-        """惰性初始化实例级锁，防止并发事件/定时任务覆写 H&R 记录。"""
+        """惰性初始化实例级记录锁，防止并发事件/定时任务覆写持久化记录。"""
         lock = self.__dict__.get("_records_lock")
         if lock is None:
             lock = threading.Lock()
             self._records_lock = lock
         return lock
+
+    def _get_tag_ops_lock(self) -> threading.Lock:
+        """惰性初始化实例级标签操作锁，串行化并发事件打标与孤儿空标签清理（绝不与 _records_lock 嵌套）。"""
+        lock = self.__dict__.get("_tag_ops_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._tag_ops_lock = lock
+        return lock
+
+    def _get_recent_tag_map(self) -> Dict[str, float]:
+        """获取实例级近期打标保护表（调用方需持有 _tag_ops_lock）。"""
+        mapping = self.__dict__.get("_recent_tag_timestamps")
+        if mapping is None:
+            mapping = {}
+            self._recent_tag_timestamps = mapping
+        return mapping
+
+    def _mark_recent_tags_unlocked(self, tags: List[str], now: Optional[float] = None) -> None:
+        """在持有 _tag_ops_lock 时登记近期写入的标签，防止并发空标签清理误删。"""
+        ts = time.time() if now is None else now
+        recent = self._get_recent_tag_map()
+        for tag in tags:
+            clean = str(tag or "").strip()
+            if clean:
+                recent[clean.casefold()] = ts
+
+    def _active_recent_tags_unlocked(self, now: Optional[float] = None) -> Set[str]:
+        """在持有 _tag_ops_lock 时返回仍在保护窗口内的近期标签集合，并清理过期项。"""
+        ts = time.time() if now is None else now
+        recent = self._get_recent_tag_map()
+        active: Set[str] = set()
+        for key in list(recent.keys()):
+            if (ts - recent[key]) <= self._RECENT_TAG_PROTECT_SECONDS:
+                active.add(key)
+            else:
+                recent.pop(key, None)
+        return active
+
+    @staticmethod
+    def _create_site_resolver() -> SiteNameResolver:
+        """构造只读 SitesHelper 反查器（初始化异常显式标记 init_failed=True 以便按站名规则保守拦截）。"""
+        try:
+            return SiteNameResolver(SitesHelper(), init_failed=False)
+        except Exception as err:
+            logger.warning(f"QB 自动清理：初始化 SitesHelper 失败，站名反查不可用：{err}")
+            return SiteNameResolver(None, init_failed=True)
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """读取配置并初始化插件运行状态。"""
@@ -176,6 +238,11 @@ class QBAutoClean(_PluginBase):
         max_del = parse_non_negative_int(config.get("max_delete_per_run"))
         self._max_delete_per_run = max(1, 50 if max_del is None else max_del)
         self._dry_run = normalize_bool(config.get("dry_run"), default=False)
+
+        # 轻量站点标签与空标签回收
+        self._site_tag_enabled = normalize_bool(config.get("site_tag_enabled"), default=False)
+        self._site_tag_prefix = str(config.get("site_tag_prefix") or "").strip()
+        self._clean_unused_tags = normalize_bool(config.get("clean_unused_tags"), default=False)
 
         # H&R 配置（老版本升级缺少新键时默认启用保护，且尊重已有永久豁免不产生意外删除）
         hr_enabled = normalize_bool(config.get("hr_enabled"), default=True)
@@ -236,7 +303,8 @@ class QBAutoClean(_PluginBase):
                 f"QB 自动清理已启用：周期[{self._cron}] 等待{self._delay_minutes}分钟 "
                 f"下载器{self._downloaders or '全部qBittorrent'} 演练模式[{self._dry_run}] "
                 f"H&R满期清理[{self._hr_config.enabled} 默认{self._hr_config.default_seed_hours:g}h+"
-                f"{self._hr_config.buffer_hours:g}h 站点规则{len(self._hr_config.site_rules)}条]"
+                f"{self._hr_config.buffer_hours:g}h 站点规则{len(self._hr_config.site_rules)}条] "
+                f"站点标签[{self._site_tag_enabled}] 空标签清理[{self._clean_unused_tags}]"
             )
             for warn in self._config_warnings:
                 logger.warning(f"QB 自动清理配置提示：{warn}")
@@ -309,70 +377,118 @@ class QBAutoClean(_PluginBase):
 
     @eventmanager.register(EventType.DownloadAdded)
     def on_download_added(self, event: Event = None) -> None:
-        """监听 MoviePilot 下载入库事件：先登记 H&R 保护记录，再按需补打 qB 标签。"""
+        """监听 MoviePilot 下载入库事件：登记 H&R 保护记录，并按需合并补打 H&R 与站点标签。"""
         if not self._enabled:
             return
         if not event or not event.event_data:
             return
-        info = extract_download_added_hr_info(event.event_data, self._hr_config)
-        if not info:
+
+        site_resolver = self._create_site_resolver()
+        meta = extract_download_added_metadata(event.event_data, site_resolver=site_resolver)
+        if not meta:
             return
 
-        now = time.time()
-        torrent_hash = info["hash"]
-        downloader = info["downloader"]
+        hr_info = extract_download_added_hr_info(
+            event.event_data,
+            self._hr_config,
+            site_resolver=site_resolver,
+        )
+        torrent_hash = meta["hash"]
+        downloader = meta["downloader"]
+
+        tags_to_add: List[str] = []
         rec_key = _make_record_key(downloader, torrent_hash)
+        was_hr_tagged = False
 
-        # 1. 先落盘保护，避免后续 RPC 阻塞期间并发巡检把任务当普通任务误删
-        with self._get_records_lock():
-            records = self._load_hr_records_unlocked()
-            existing = records.get(rec_key)
-            detected_at = (
-                float(existing.get("detected_at"))
-                if isinstance(existing, dict) and existing.get("detected_at")
-                else now
-            )
-            was_tagged = bool(existing.get("tagged")) if isinstance(existing, dict) else False
-            records[rec_key] = {
-                "hash": torrent_hash,
-                "name": info["name"] or (existing.get("name", "") if isinstance(existing, dict) else ""),
-                "site_name": info["site_name"] or (existing.get("site_name", "") if isinstance(existing, dict) else ""),
-                "site_domain": info["site_domain"] or (existing.get("site_domain", "") if isinstance(existing, dict) else ""),
-                "downloader": downloader or (existing.get("downloader", "") if isinstance(existing, dict) else ""),
-                "source": info["source"],
-                "detected_at": detected_at,
-                "last_seen_at": now,
-                "tagged": was_tagged,
-            }
-            self._warn_if_records_large(records)
-            self.save_data("hr_records", records)
-
-        # 2. 再尝试自动打标，成功后再回写 tagged=True
-        tagged = was_tagged
-        if not tagged and self._hr_config.auto_tag and not self._dry_run and self._hr_config.tags:
-            if not self._downloaders or not downloader or downloader in self._downloaders:
-                tagged = self._try_tag_torrent(
-                    torrent_hash=torrent_hash,
-                    downloader_name=downloader,
-                    tag=self._hr_config.primary_tag,
+        # 1. 若命中 H&R，先落盘保护，避免后续 RPC 阻塞期间并发巡检把任务当普通任务误删
+        if hr_info is not None:
+            now = time.time()
+            with self._get_records_lock():
+                records = self._load_hr_records_unlocked()
+                existing = records.get(rec_key)
+                detected_at = (
+                    float(existing.get("detected_at"))
+                    if isinstance(existing, dict) and existing.get("detected_at")
+                    else now
                 )
-                if tagged:
+                was_hr_tagged = bool(existing.get("tagged")) if isinstance(existing, dict) else False
+                records[rec_key] = {
+                    "hash": torrent_hash,
+                    "name": hr_info["name"] or (existing.get("name", "") if isinstance(existing, dict) else ""),
+                    "site_name": hr_info["site_name"] or (existing.get("site_name", "") if isinstance(existing, dict) else ""),
+                    "site_domain": hr_info["site_domain"] or (existing.get("site_domain", "") if isinstance(existing, dict) else ""),
+                    "downloader": downloader or (existing.get("downloader", "") if isinstance(existing, dict) else ""),
+                    "source": hr_info["source"],
+                    "detected_at": detected_at,
+                    "last_seen_at": now,
+                    "tagged": was_hr_tagged,
+                }
+                self._warn_if_records_large(records)
+                self.save_data("hr_records", records)
+
+            if not was_hr_tagged and self._hr_config.auto_tag and self._hr_config.tags:
+                tags_to_add.append(self._hr_config.primary_tag)
+
+        # 2. 若启用自动站点标签，合并入同一批打标列表（避免重复 RPC）
+        site_tag = ""
+        if self._site_tag_enabled and meta["site_name"]:
+            site_tag = format_site_tag(meta["site_name"], self._site_tag_prefix)
+            if site_tag and site_tag.casefold() not in {t.casefold() for t in tags_to_add}:
+                tags_to_add.append(site_tag)
+
+        tagged_ok = False
+        if tags_to_add and not self._dry_run:
+            if not self._downloaders or not downloader or downloader in self._downloaders:
+                with self._get_tag_ops_lock():
+                    self._mark_recent_tags_unlocked(tags_to_add)
+                    tagged_ok = self._try_tag_torrent(
+                        torrent_hash=torrent_hash,
+                        downloader_name=downloader,
+                        tags=tags_to_add,
+                    )
+                if tagged_ok and hr_info is not None and not was_hr_tagged and self._hr_config.auto_tag and self._hr_config.tags:
                     with self._get_records_lock():
                         latest = self._load_hr_records_unlocked()
                         if rec_key in latest:
                             latest[rec_key]["tagged"] = True
                             self.save_data("hr_records", latest)
 
-        logger.info(
-            f"QB 自动清理：捕获 H&R 种子 [{info['name'] or torrent_hash}] "
-            f"下载器[{downloader or '未指定'}] "
-            f"站点[{info['site_name'] or info['site_domain'] or '未知'}] "
-            f"来源[{info['source']}] 自动打标[{tagged}]"
-        )
+        # 3. 若开启自动站点标签但未能即时打标（如 qB 5.x 新任务索引延迟），单独落盘待补站点标签
+        #    绝不写入 hr_records，避免给普通任务制造 H&R 假阳性
+        if site_tag and not tagged_ok and not self._dry_run:
+            if not self._downloaders or not downloader or downloader in self._downloaders:
+                now_ts = time.time()
+                with self._get_records_lock():
+                    pending_map = self._load_pending_site_tags_unlocked()
+                    pending_map[rec_key] = {
+                        "hash": torrent_hash,
+                        "downloader": downloader,
+                        "site_name": meta["site_name"],
+                        "site_tag": site_tag,
+                        "created_at": now_ts,
+                    }
+                    self.save_data("pending_site_tags", pending_map)
 
-    def _try_tag_torrent(self, torrent_hash: str, downloader_name: str, tag: str) -> bool:
-        """尝试向 qBittorrent 指定任务追加 H&R 标签（失败时留待定时巡检补打）。"""
-        if not torrent_hash or not tag:
+        if hr_info is not None:
+            logger.info(
+                f"QB 自动清理：捕获 H&R 种子 [{hr_info['name'] or torrent_hash}] "
+                f"下载器[{downloader or '未指定'}] "
+                f"站点[{hr_info['site_name'] or hr_info['site_domain'] or '未知'}] "
+                f"来源[{hr_info['source']}] 自动打标[{tagged_ok or was_hr_tagged}]"
+            )
+        elif site_tag and tagged_ok:
+            logger.info(
+                f"QB 自动清理：已为新任务 [{meta['name'] or torrent_hash}] 打站点标签 [{site_tag}]"
+            )
+        elif site_tag and not self._dry_run:
+            logger.debug(
+                f"QB 自动清理：新任务 [{meta['name'] or torrent_hash}] 暂未就绪，已登记待补站点标签 [{site_tag}]"
+            )
+
+    def _try_tag_torrent(self, torrent_hash: str, downloader_name: str, tags: List[str]) -> bool:
+        """尝试向 qBittorrent 指定任务追加标签（失败时留待定时巡检补打）。"""
+        clean_tags = [str(t).strip() for t in tags if str(t).strip()]
+        if not torrent_hash or not clean_tags:
             return False
         try:
             helper = DownloaderHelper()
@@ -407,7 +523,7 @@ class QBAutoClean(_PluginBase):
                 found, err = client.get_torrents(ids=torrent_hash)
                 if err or not found:
                     continue
-                if client.set_torrents_tag(ids=torrent_hash, tags=[tag]):
+                if client.set_torrents_tag(ids=torrent_hash, tags=clean_tags):
                     return True
             except Exception as err:
                 logger.debug(f"QB 自动清理：在下载器 {name} 为 {torrent_hash} 打标失败：{err}")
@@ -432,6 +548,58 @@ class QBAutoClean(_PluginBase):
                 entry["downloader"] = dl_norm
             cleaned[norm_key] = entry
         return cleaned
+
+    def _load_pending_site_tags_unlocked(self) -> Dict[str, Dict[str, Any]]:
+        """读取待补站点标签记录（与 hr_records 完全隔离，调用方需持有 _records_lock）。"""
+        raw = self.get_data("pending_site_tags")
+        if not isinstance(raw, dict):
+            return {}
+        cleaned: Dict[str, Dict[str, Any]] = {}
+        for key, value in raw.items():
+            if not isinstance(key, str) or not key.strip() or not isinstance(value, dict):
+                continue
+            dl_norm, h_lower = _parse_record_key(key, value)
+            if not h_lower:
+                continue
+            norm_key = _make_record_key(dl_norm, h_lower)
+            entry = dict(value)
+            entry["hash"] = h_lower
+            if dl_norm and not entry.get("downloader"):
+                entry["downloader"] = dl_norm
+            cleaned[norm_key] = entry
+        return cleaned
+
+    def _reconcile_pending_site_tags(
+        self,
+        *,
+        resolved_keys: Set[Tuple[str, str]],
+        deleted_entries: List[Tuple[str, str, float]],
+        now: float,
+    ) -> None:
+        """在锁内清理已完成补标、已删除或超 24 小时过期的待补站点标签记录。"""
+        with self._get_records_lock():
+            pending_map = self._load_pending_site_tags_unlocked()
+            if not pending_map:
+                return
+            changed = False
+            for dl_name, h_lower in resolved_keys:
+                if pending_map.pop(_make_record_key(dl_name, h_lower), None) is not None:
+                    changed = True
+                if pending_map.pop(_make_record_key("", h_lower), None) is not None:
+                    changed = True
+            for dl_name, h_lower, snapshot_ts in deleted_entries:
+                rec_key = _make_record_key(dl_name, h_lower)
+                rec = pending_map.get(rec_key)
+                if rec is not None and float(rec.get("created_at") or 0) <= snapshot_ts:
+                    pending_map.pop(rec_key, None)
+                    changed = True
+            for key in list(pending_map.keys()):
+                created_at = float(pending_map[key].get("created_at") or 0)
+                if created_at > 0 and (now - created_at) >= self._PENDING_SITE_TAG_TTL_SECONDS:
+                    pending_map.pop(key, None)
+                    changed = True
+            if changed:
+                self.save_data("pending_site_tags", pending_map)
 
     @staticmethod
     def _warn_if_records_large(records: Dict[str, Dict[str, Any]]) -> None:
@@ -475,7 +643,6 @@ class QBAutoClean(_PluginBase):
                     if rec_ts <= snapshot_ts:
                         records.pop(rec_key, None)
                         changed = True
-                # 若仅存在无下载器的通配记录，只有在全部下载器都健康扫描且其他实例不再持有该 hash 时才清理
                 wild_key = _make_record_key("", h_lower)
                 wild_rec = records.get(wild_key)
                 if wild_rec is not None and scanned_all_configured:
@@ -519,7 +686,6 @@ class QBAutoClean(_PluginBase):
                         records.pop(key, None)
                         changed = True
                 else:
-                    # 无下载器通配记录：仅在未限定部分下载器且全部 qB 均健康扫描完成时才允许过期清理
                     if scanned_all_configured and h_lower not in all_seen_hashes:
                         records.pop(key, None)
                         changed = True
@@ -596,14 +762,17 @@ class QBAutoClean(_PluginBase):
 
         with self._get_records_lock():
             hr_records_snapshot = self._load_hr_records_unlocked()
+            pending_site_tags_snapshot = self._load_pending_site_tags_unlocked()
             snapshot_ts = time.time()
 
+        site_resolver = self._create_site_resolver()
         now = time.time()
         parts: List[str] = []
         deleted: List[str] = []
         watchlist: List[Dict[str, Any]] = []
         seen_by_downloader: Dict[str, Set[str]] = {}
         newly_tagged_keys: Set[Tuple[str, str]] = set()
+        resolved_site_tag_keys: Set[Tuple[str, str]] = set()
         deleted_entries: List[Tuple[str, str, float]] = []
         healthy_downloaders: Set[str] = set()
         all_healthy = True
@@ -615,7 +784,8 @@ class QBAutoClean(_PluginBase):
                     name=name,
                     dry_run=dry_run,
                     hr_records=hr_records_snapshot,
-                    snapshot_ts=snapshot_ts,
+                    pending_site_tags_store=pending_site_tags_snapshot,
+                    site_resolver=site_resolver,
                     now=now,
                 )
             except Exception as err:
@@ -631,6 +801,8 @@ class QBAutoClean(_PluginBase):
                 all_healthy = False
             for h in one_meta.get("newly_tagged_hashes") or ():
                 newly_tagged_keys.add((name, h))
+            for h in one_meta.get("resolved_site_tag_hashes") or ():
+                resolved_site_tag_keys.add((name, h))
             for h in one_meta.get("deleted_hashes") or ():
                 deleted_entries.append((name, h, snapshot_ts))
             watchlist.extend(one_meta.get("watchlist") or ())
@@ -641,6 +813,11 @@ class QBAutoClean(_PluginBase):
             deleted_entries=deleted_entries,
             healthy_downloaders=healthy_downloaders,
             scanned_all_configured=bool(targeted_all_qb and all_healthy and len(healthy_downloaders) == len(names)),
+            now=now,
+        )
+        self._reconcile_pending_site_tags(
+            resolved_keys=resolved_site_tag_keys,
+            deleted_entries=deleted_entries,
             now=now,
         )
 
@@ -670,12 +847,16 @@ class QBAutoClean(_PluginBase):
         name: str,
         dry_run: bool,
         hr_records: Optional[Dict[str, Dict[str, Any]]] = None,
-        snapshot_ts: Optional[float] = None,
+        pending_site_tags_store: Optional[Dict[str, Dict[str, Any]]] = None,
+        site_resolver: Optional[SiteNameResolver] = None,
         now: Optional[float] = None,
     ) -> Tuple[str, List[str], Dict[str, Any]]:
-        """处理单个下载器：统计候选并在删除前复核最新 H&R 记录（仅删任务、保留文件）。"""
+        """处理单个下载器：统计候选 -> 删前复核 -> 删除 -> 补打剩余任务站点标签 -> 回收孤儿空标签。"""
         now = time.time() if now is None else now
         hr_records = hr_records or {}
+        pending_site_tags_store = pending_site_tags_store or {}
+        site_resolver = site_resolver or SiteNameResolver(None)
+
         service = helper.get_service(name)
         if not service or not service.instance:
             logger.warning(f"QB 自动清理：下载器 {name} 未连接或实例不存在，跳过")
@@ -703,6 +884,8 @@ class QBAutoClean(_PluginBase):
             downloader_name=name,
             client=client,
             hr_records=hr_records,
+            pending_site_tags_store=pending_site_tags_store,
+            site_resolver=site_resolver,
             dry_run=dry_run,
             now=now,
         )
@@ -715,58 +898,194 @@ class QBAutoClean(_PluginBase):
 
         meta["healthy"] = True
         meta["deleted_hashes"] = set()
-        hr_note = f"，H&R保护 {stats['hr_protected']}" if stats["hr_protected"] else ""
+        deleted_names: List[str] = []
+        deleted_set: Set[str] = set()
+        hr_deleted_count = 0
+        dry_candidate_count = 0
+        delete_failed = False
 
-        if not candidates:
-            return f"{name}：候选 0（总数 {stats['total']}{hr_note}）", [], meta
-
-        to_delete = candidates[: self._max_delete_per_run]
-
-        # 删除前复核最新 hr_records，阻断 get_torrents() 期间并发新入库 H&R 导致的竞态误删
-        to_delete, newly_blocked = self._recheck_candidates_against_latest_records(
-            to_delete=to_delete,
-            downloader_name=name,
-            delay_seconds=max(0, int(self._delay_minutes)) * 60,
-        )
-        if newly_blocked:
-            stats["hr_protected"] += len(newly_blocked)
-            hr_note = f"，H&R保护 {stats['hr_protected']}"
-            for blocked_item in newly_blocked:
-                meta["watchlist"].append(blocked_item)
-
-        if not to_delete:
-            return f"{name}：候选 0（总数 {stats['total']}{hr_note}）", [], meta
-
-        name_list = "、".join(
-            f"{item['name']}[H&R满期]" if item.get("is_hr") else item["name"]
-            for item in to_delete
-        )
-        if dry_run:
-            logger.info(
-                f"QB 自动清理[{name}]：演练模式，将删除 {len(to_delete)} 个任务（仅删任务、保留文件）：{name_list}"
+        if candidates:
+            to_delete = candidates[: self._max_delete_per_run]
+            to_delete, newly_blocked = self._recheck_candidates_against_latest_records(
+                to_delete=to_delete,
+                downloader_name=name,
+                delay_seconds=max(0, int(self._delay_minutes)) * 60,
             )
-            return f"{name}：演练候选 {len(to_delete)}{hr_note}", [], meta
+            if newly_blocked:
+                stats["hr_protected"] += len(newly_blocked)
+                for blocked_item in newly_blocked:
+                    meta["watchlist"].append(blocked_item)
 
-        ids = [item["hash"] for item in to_delete]
-        try:
-            ok = client.delete_torrents(delete_file=False, ids=ids)
-        except Exception as err:
-            logger.error(f"QB 自动清理[{name}]：删除任务失败：{err}")
-            return f"{name}：删除失败", [], meta
-        if not ok:
-            logger.error(f"QB 自动清理[{name}]：删除接口返回失败：{name_list}")
-            return f"{name}：删除失败", [], meta
+            if to_delete:
+                name_list = "、".join(
+                    f"{item['name']}[H&R满期]" if item.get("is_hr") else item["name"]
+                    for item in to_delete
+                )
+                if dry_run:
+                    dry_candidate_count = len(to_delete)
+                    logger.info(
+                        f"QB 自动清理[{name}]：演练模式，将删除 {len(to_delete)} 个任务（仅删任务、保留文件）：{name_list}"
+                    )
+                else:
+                    ids = [item["hash"] for item in to_delete]
+                    try:
+                        ok = client.delete_torrents(delete_file=False, ids=ids)
+                    except Exception as err:
+                        logger.error(f"QB 自动清理[{name}]：删除任务失败：{err}")
+                        ok = False
+                    if not ok:
+                        delete_failed = True
+                        logger.error(f"QB 自动清理[{name}]：删除接口返回失败：{name_list}")
+                    else:
+                        deleted_set = {h.lower() for h in ids}
+                        meta["deleted_hashes"] = deleted_set
+                        meta["watchlist"] = [
+                            item for item in meta.get("watchlist", [])
+                            if item.get("_hash") not in deleted_set
+                        ]
+                        deleted_names = [item["name"] for item in to_delete]
+                        hr_deleted_count = sum(1 for item in to_delete if item.get("is_hr"))
+                        hr_del_note = f"（含 H&R 满期 {hr_deleted_count}）" if hr_deleted_count else ""
+                        logger.info(
+                            f"QB 自动清理[{name}]：已删除 {len(ids)} 个任务{hr_del_note}（仅删任务、保留文件）：{name_list}"
+                        )
 
-        deleted_set = {h.lower() for h in ids}
-        meta["deleted_hashes"] = deleted_set
-        meta["watchlist"] = [
-            item for item in meta.get("watchlist", [])
-            if item.get("_hash") not in deleted_set
-        ]
-        hr_deleted_count = sum(1 for item in to_delete if item.get("is_hr"))
-        hr_del_note = f"（含 H&R 满期 {hr_deleted_count}）" if hr_deleted_count else ""
-        logger.info(f"QB 自动清理[{name}]：已删除 {len(ids)} 个任务{hr_del_note}（仅删任务、保留文件）：{name_list}")
-        return f"{name}：删除 {len(ids)} 个{hr_del_note}{hr_note}", [item["name"] for item in to_delete], meta
+        # 对本轮未被删除的剩余任务补打站点标签（演练模式不写入 qB；受 _tag_ops_lock 保护）
+        site_tagged_count = 0
+        recently_added_tags: Set[str] = set()
+        resolved_site_tag_hashes: Set[str] = set(meta.get("resolved_site_tag_hashes") or ())
+        if self._site_tag_enabled and not dry_run:
+            pending_list = [
+                (item_hash_raw, item_name, site_tag)
+                for item_hash_raw, item_name, site_tag in (meta.get("pending_site_tags") or ())
+                if item_hash_raw.lower() not in deleted_set
+            ]
+            if pending_list:
+                with self._get_tag_ops_lock():
+                    self._mark_recent_tags_unlocked([st for _, _, st in pending_list])
+                    for item_hash_raw, item_name, site_tag in pending_list:
+                        try:
+                            if client.set_torrents_tag(ids=item_hash_raw, tags=[site_tag]):
+                                site_tagged_count += 1
+                                recently_added_tags.add(site_tag)
+                                resolved_site_tag_hashes.add(item_hash_raw.lower())
+                        except Exception as err:
+                            logger.debug(
+                                f"QB 自动清理[{name}]：补打站点标签 [{site_tag}] 失败 [{item_name}]：{err}"
+                            )
+            if site_tagged_count:
+                logger.info(f"QB 自动清理[{name}]：已为 {site_tagged_count} 个存量任务补打站点标签")
+        meta["resolved_site_tag_hashes"] = resolved_site_tag_hashes
+
+        # 回收 qB 孤儿空标签（仅清理无任何任务使用的非保护标签）
+        unused_cleaned = 0
+        if self._clean_unused_tags:
+            unused_cleaned = self._cleanup_unused_tags_for_client(
+                client=client,
+                downloader_name=name,
+                dry_run=dry_run,
+                recently_added_tags=recently_added_tags,
+            )
+
+        hr_note = f"，H&R保护 {stats['hr_protected']}" if stats["hr_protected"] else ""
+        tag_notes: List[str] = []
+        if site_tagged_count:
+            tag_notes.append(f"站标 {site_tagged_count}")
+        if unused_cleaned:
+            tag_notes.append(f"{'演练清孤儿标' if dry_run else '清孤儿标'} {unused_cleaned}")
+        extra_note = f"，{'，'.join(tag_notes)}" if tag_notes else ""
+
+        if delete_failed:
+            return f"{name}：删除失败{hr_note}{extra_note}", [], meta
+        if dry_run and dry_candidate_count:
+            return f"{name}：演练候选 {dry_candidate_count}{hr_note}{extra_note}", [], meta
+        if deleted_names:
+            hr_del_note = f"（含 H&R 满期 {hr_deleted_count}）" if hr_deleted_count else ""
+            return f"{name}：删除 {len(deleted_names)} 个{hr_del_note}{hr_note}{extra_note}", deleted_names, meta
+        return f"{name}：候选 0（总数 {stats['total']}{hr_note}{extra_note}）", [], meta
+
+    def _cleanup_unused_tags_for_client(
+        self,
+        *,
+        client: Any,
+        downloader_name: str,
+        dry_run: bool,
+        recently_added_tags: Set[str],
+    ) -> int:
+        """安全清理 qB 全局未使用的孤儿标签（与事件打标串行协调，严防误删并发新任务标签）。"""
+        qbc = getattr(client, "qbc", None)
+        if qbc is None or not hasattr(qbc, "torrents_tags"):
+            return 0
+
+        # 先在 _records_lock 下读取受保护的记录站名与待补标，避免与 _tag_ops_lock 嵌套
+        protected_base: Set[str] = set(split_csv_tokens(self._exclude_tags))
+        protected_base.update(self._hr_config.tags)
+        protected_base.update(recently_added_tags)
+        with self._get_records_lock():
+            latest_hr_records = self._load_hr_records_unlocked()
+            latest_pending_site_tags = self._load_pending_site_tags_unlocked()
+        for rec in latest_hr_records.values():
+            sn = str(rec.get("site_name") or "").strip()
+            if sn:
+                protected_base.add(format_site_tag(sn, self._site_tag_prefix))
+                protected_base.add(format_site_tag(sn, ""))
+        for prec in latest_pending_site_tags.values():
+            st = str(prec.get("site_tag") or "").strip()
+            if st:
+                protected_base.add(st)
+
+        # 在 _tag_ops_lock 内串行执行：读取全局标签 -> 二次回读全量任务 -> 合并近期事件打标保护 -> 删除孤儿标签
+        with self._get_tag_ops_lock():
+            try:
+                all_tags = qbc.torrents_tags()
+            except Exception as err:
+                logger.debug(f"QB 自动清理[{downloader_name}]：读取 qB 全局标签列表失败，跳过空标签清理：{err}")
+                return 0
+            if not all_tags:
+                return 0
+
+            try:
+                fresh_torrents, err = client.get_torrents()
+            except Exception as err_exc:
+                logger.warning(f"QB 自动清理[{downloader_name}]：回读任务列表失败，跳过空标签清理：{err_exc}")
+                return 0
+            if err or not fresh_torrents:
+                # 列表为空或查询报错时保守跳过，防瞬时异常误清全局标签
+                return 0
+
+            used_tags: Set[str] = set()
+            for torrent in fresh_torrents:
+                tags, tags_known = extract_tags(torrent)
+                if not tags_known:
+                    logger.warning(
+                        f"QB 自动清理[{downloader_name}]：存在缺失 tags 字段的任务，为防误删在用标签，跳过本轮空标签清理"
+                    )
+                    return 0
+                used_tags.update(tags)
+
+            protected = set(protected_base)
+            protected.update(self._active_recent_tags_unlocked())
+
+            unused = compute_unused_tags(all_tags, used_tags, protected)
+            if not unused:
+                return 0
+
+            if dry_run:
+                logger.info(
+                    f"QB 自动清理[{downloader_name}]：演练模式，发现 {len(unused)} 个孤儿空标签：{'、'.join(unused)}"
+                )
+                return len(unused)
+
+            try:
+                ok = client.delete_torrents_tag(ids=None, tag=unused)
+            except Exception as err:
+                logger.error(f"QB 自动清理[{downloader_name}]：删除孤儿空标签失败：{err}")
+                return 0
+            if not ok:
+                logger.warning(f"QB 自动清理[{downloader_name}]：删除孤儿空标签接口返回失败：{'、'.join(unused)}")
+                return 0
+            logger.info(f"QB 自动清理[{downloader_name}]：已清理 {len(unused)} 个孤儿空标签：{'、'.join(unused)}")
+            return len(unused)
 
     def _recheck_candidates_against_latest_records(
         self,
@@ -790,7 +1109,6 @@ class QBAutoClean(_PluginBase):
                 verified.append(item)
                 continue
 
-            # 若期间新出现记录（或已有记录更新了站点信息），重跑永久豁免域名与 H&R 完整判定
             site_domain = str((latest_rec or {}).get("site_domain") or "")
             if exclude_domains and matches_exclude_domains(
                 item["tracker_urls"],
@@ -812,6 +1130,8 @@ class QBAutoClean(_PluginBase):
                 hr_record=latest_rec,
                 hr_config=self._hr_config,
                 delay_seconds=delay_seconds,
+                resolved_site_names=item.get("resolved_site_names") or (),
+                site_lookup_failed=bool(item.get("site_lookup_failed")),
             )
             if decision.is_hr and not decision.allow_delete:
                 logger.warning(
@@ -842,12 +1162,16 @@ class QBAutoClean(_PluginBase):
         downloader_name: str = "",
         client: Any = None,
         hr_records: Optional[Dict[str, Dict[str, Any]]] = None,
+        pending_site_tags_store: Optional[Dict[str, Dict[str, Any]]] = None,
+        site_resolver: Optional[SiteNameResolver] = None,
         dry_run: bool = False,
         now: Optional[float] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, Any]]:
         """按配置与 H&R 考核规则过滤全量任务，返回（候选列表, 统计信息, 监控与记录增量）。"""
         now = time.time() if now is None else now
         hr_records = hr_records or {}
+        pending_site_tags_store = pending_site_tags_store or {}
+        site_resolver = site_resolver or SiteNameResolver(None)
         delay_seconds = max(0, int(self._delay_minutes)) * 60
         exclude_tags_lower = {t.casefold() for t in split_csv_tokens(self._exclude_tags)}
         exclude_domains = split_csv_tokens(self._exclude_domains)
@@ -870,6 +1194,39 @@ class QBAutoClean(_PluginBase):
         watchlist: List[Dict[str, Any]] = []
         seen_hashes: Set[str] = set()
         newly_tagged_hashes: Set[str] = set()
+        resolved_site_tag_hashes: Set[str] = set()
+        pending_site_tags_map: Dict[str, Tuple[str, str, str]] = {}
+
+        def _queue_site_tag(
+            h_raw: str,
+            h_low: str,
+            t_name: str,
+            t_tags_lower: Set[str],
+            t_tags_known: bool,
+            t_hr_rec: Optional[Dict[str, Any]],
+            t_pending_rec: Optional[Dict[str, Any]],
+            t_resolved_names: List[str],
+        ) -> None:
+            if not self._site_tag_enabled or not t_tags_known or not h_raw:
+                return
+            desired_site_tag = ""
+            if t_pending_rec is not None:
+                desired_site_tag = str(t_pending_rec.get("site_tag") or "").strip()
+                if not desired_site_tag and t_pending_rec.get("site_name"):
+                    desired_site_tag = format_site_tag(str(t_pending_rec["site_name"]), self._site_tag_prefix)
+            if not desired_site_tag:
+                primary_site_name = str((t_hr_rec or {}).get("site_name") or "").strip() or (
+                    t_resolved_names[0] if t_resolved_names else ""
+                )
+                desired_site_tag = format_site_tag(primary_site_name, self._site_tag_prefix)
+            if not desired_site_tag:
+                return
+            if desired_site_tag.casefold() in t_tags_lower:
+                if t_pending_rec is not None:
+                    resolved_site_tag_hashes.add(h_low)
+                pending_site_tags_map.pop(h_low, None)
+            else:
+                pending_site_tags_map[h_low] = (h_raw, t_name, desired_site_tag)
 
         for torrent in torrents:
             torrent_hash_raw = str(getattr(torrent, "hash", "") or "").strip()
@@ -894,14 +1251,48 @@ class QBAutoClean(_PluginBase):
             tags_lower = {t.casefold() for t in tags}
 
             hr_record = _lookup_hr_record(hr_records, downloader_name, torrent_hash) if torrent_hash else None
+            pending_tag_rec = (
+                _lookup_hr_record(pending_site_tags_store, downloader_name, torrent_hash)
+                if torrent_hash
+                else None
+            )
             site_domain = str((hr_record or {}).get("site_domain") or "")
 
-            # 第一阶段：零开销提取主 tracker 与 magnet_uri
+            # 第一阶段：零开销提取主 tracker 与 magnet_uri，并反查 SitesHelper 站名
+            fetched_all_trackers = False
             tracker_urls, tracker_hosts, tracker_known, tracker_rpc_failed = extract_tracker_urls(
                 torrent,
                 client=client,
                 fetch_all_trackers=False,
             )
+            resolved_site_names, site_lookup_failed = site_resolver.resolve_all_with_status(
+                tracker_hosts,
+                site_domain=site_domain,
+            )
+            # 当启用自动站点标签且尚无已知站名（或主 tracker 未知）时，补查完整 Tracker 以便从次级 Tracker 反查站名
+            has_known_site_for_tag = bool(
+                (hr_record or {}).get("site_name")
+                or (pending_tag_rec or {}).get("site_tag")
+                or (pending_tag_rec or {}).get("site_name")
+                or resolved_site_names
+            )
+            if self._site_tag_enabled and not has_known_site_for_tag and client is not None:
+                fetched_all_trackers = True
+                tracker_urls, tracker_hosts, tracker_known, tracker_rpc_failed = extract_tracker_urls(
+                    torrent,
+                    client=client,
+                    fetch_all_trackers=True,
+                )
+                resolved_site_names, site_lookup_failed = site_resolver.resolve_all_with_status(
+                    tracker_hosts,
+                    site_domain=site_domain,
+                )
+
+            if site_lookup_failed and hr_cfg.has_site_name_rules:
+                logger.warning(
+                    f"QB 自动清理[{downloader_name}]：任务 [{torrent_name or torrent_hash}] 站点名反查异常"
+                    f"（{site_resolver.last_error or 'SitesHelper 不可用'}），存在按站名配置的 H&R 规则，保守跳过"
+                )
 
             # 1. 初评 H&R 与永久豁免
             hr_decision = evaluate_hr_status(
@@ -915,6 +1306,19 @@ class QBAutoClean(_PluginBase):
                 hr_record=hr_record,
                 hr_config=hr_cfg,
                 delay_seconds=delay_seconds,
+                resolved_site_names=resolved_site_names,
+                site_lookup_failed=site_lookup_failed,
+            )
+
+            _queue_site_tag(
+                torrent_hash_raw,
+                torrent_hash,
+                torrent_name,
+                tags_lower,
+                tags_known,
+                hr_record,
+                pending_tag_rec,
+                resolved_site_names,
             )
 
             permanently_excluded = False
@@ -944,7 +1348,10 @@ class QBAutoClean(_PluginBase):
                     newly_tagged_hashes.add(torrent_hash)
                 elif not dry_run and not hr_decision.allow_delete and client is not None:
                     try:
-                        if client.set_torrents_tag(ids=torrent_hash_raw, tags=[primary_tag]):
+                        with self._get_tag_ops_lock():
+                            self._mark_recent_tags_unlocked([primary_tag])
+                            tag_applied = client.set_torrents_tag(ids=torrent_hash_raw, tags=[primary_tag])
+                        if tag_applied:
                             newly_tagged_hashes.add(torrent_hash)
                             if tags_known:
                                 tags.add(primary_tag)
@@ -953,7 +1360,7 @@ class QBAutoClean(_PluginBase):
                     except Exception as err:
                         logger.debug(f"QB 自动清理：补打标签失败 [{torrent_name}]：{err}")
 
-            # 基础前置门槛（未完成/异常状态/未到时间/暂停/非MP/无hash/永久豁免）
+            # 基础前置门槛
             if permanently_excluded:
                 if hr_decision.is_hr:
                     watchlist.append(
@@ -1049,15 +1456,24 @@ class QBAutoClean(_PluginBase):
                 logger.warning(f"QB 自动清理：跳过缺少 hash 的异常任务 [{torrent_name}]")
                 continue
 
-            # 第二阶段（按需全量 Tracker 核查）：
-            # 凡配置了域名规则（永久豁免域名或站点 H&R 规则）且初评准备放行或缺少有效主机名时，
-            # 必须补查完整 Tracker 列表，防止多 Tracker 种子的次级 H&R/豁免站点被遗漏。
-            if has_domain_rules and (hr_decision.allow_delete or not tracker_known):
+            # 第二阶段（按需全量 Tracker + 多站点名反查）：
+            # 凡配置了域名/站点规则且初评准备放行或缺少有效主机名时，补查完整 Tracker 列表并重跑反查
+            if has_domain_rules and not fetched_all_trackers and (hr_decision.allow_delete or not tracker_known):
+                fetched_all_trackers = True
                 tracker_urls, tracker_hosts, tracker_known, tracker_rpc_failed = extract_tracker_urls(
                     torrent,
                     client=client,
                     fetch_all_trackers=True,
                 )
+                resolved_site_names, site_lookup_failed = site_resolver.resolve_all_with_status(
+                    tracker_hosts,
+                    site_domain=site_domain,
+                )
+                if site_lookup_failed and hr_cfg.has_site_name_rules:
+                    logger.warning(
+                        f"QB 自动清理[{downloader_name}]：任务 [{torrent_name or torrent_hash}] 全量站名反查异常"
+                        f"（{site_resolver.last_error or 'SitesHelper 不可用'}），保守跳过"
+                    )
                 if exclude_domains:
                     if matches_exclude_domains(
                         tracker_urls, tracker_hosts, exclude_domains, site_domain=site_domain
@@ -1080,6 +1496,19 @@ class QBAutoClean(_PluginBase):
                     hr_record=hr_record,
                     hr_config=hr_cfg,
                     delay_seconds=delay_seconds,
+                    resolved_site_names=resolved_site_names,
+                    site_lookup_failed=site_lookup_failed,
+                )
+                # 同步用第二阶段拿到的完整站名刷新补标队列（修复次级 Tracker 漏打标问题）
+                _queue_site_tag(
+                    torrent_hash_raw,
+                    torrent_hash,
+                    torrent_name,
+                    tags_lower,
+                    tags_known,
+                    hr_record,
+                    pending_tag_rec,
+                    resolved_site_names,
                 )
                 if permanently_excluded:
                     if hr_decision.is_hr:
@@ -1137,6 +1566,8 @@ class QBAutoClean(_PluginBase):
                 "tracker_hosts": tracker_hosts,
                 "tracker_known": tracker_known,
                 "tracker_rpc_failed": tracker_rpc_failed,
+                "resolved_site_names": resolved_site_names,
+                "site_lookup_failed": site_lookup_failed,
                 "state_lower": state_lower,
             })
 
@@ -1146,6 +1577,8 @@ class QBAutoClean(_PluginBase):
             "watchlist": watchlist,
             "seen_hashes": seen_hashes,
             "newly_tagged_hashes": newly_tagged_hashes,
+            "resolved_site_tag_hashes": resolved_site_tag_hashes,
+            "pending_site_tags": list(pending_site_tags_map.values()),
         }
         return candidates, stats, meta
 
@@ -1184,6 +1617,7 @@ class QBAutoClean(_PluginBase):
             "blocked_no_seeding_time",
             "blocked_unknown_tracker",
             "blocked_unknown_tags",
+            "blocked_site_lookup_failed",
         ):
             status_label, status_color, priority = "保守保护(异常)", "error", 0
         elif decision.status == "blocked_hr_cleanup_disabled":

@@ -1,10 +1,10 @@
-"""H&R 种子识别、站点规则解析与满期放行判定（纯逻辑模块）。
+"""H&R 种子识别、站点规则解析、站点名反查与满期放行判定（纯逻辑模块）。
 
 设计原则（安全优先 / fail-closed）：
 1. 永久豁免（exclude_tags / exclude_domains）优先级永远高于 H&R 到期清理；
 2. H&R 身份识别与保护始终开启；关闭「启用 H&R 满期清理」只关闭自动到期放行，绝不解除 H&R 保护；
 3. H&R 识别合并三路来源：MoviePilot DownloadAdded 事件（torrent_info.hit_and_run / labels / 站名或站点域名命中站点规则）、
-   qBittorrent 任务标签（hr_tags）、站点 H&R 规则（hr_site_rules）；
+   qBittorrent 任务标签（hr_tags）、站点 H&R 规则（hr_site_rules，支持经 SitesHelper 反查存量种子中文站名）；
 4. 多条站点规则同时命中时要求**全部满足**，绝不靠排序丢弃任何一条约束；
 5. H&R 满期判定严格依赖 qBittorrent 真实累计做种时长（seeding_time），绝不拿 `now - completion_on` 替代；
    缺失 seeding_time / 缺失 tags / Tracker 无法解析出有效主机名 / RPC 拉取完整 Tracker 失败 / 规则行有误时一律保守拒绝删除；
@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 # qBittorrent 4.x 与 5.x 全部暂停/停止状态（5.x 起 pausedUP/pausedDL 更名为 stoppedUP/stoppedDL）
@@ -44,6 +44,22 @@ UNSAFE_STATES: Set[str] = {
     "error",
     "missingfiles",
     "unknown",
+}
+
+# 孤儿空标签清理的内置保护标签（即使当前 0 任务使用也不删全局定义）
+BUILTIN_PROTECTED_TAGS: Set[str] = {
+    "moviepilot",
+    "已整理",
+    "h&r",
+    "hr",
+    "保留",
+    "保种",
+}
+
+# 常见二级公共后缀，避免反查站点时裁成公共后缀本身
+_COMMON_MULTI_TLDS: Set[str] = {
+    "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn",
+    "com.hk", "com.tw", "co.jp", "ne.jp", "com.au", "co.nz", "com.sg",
 }
 
 # 分享率提前达标时的最低真实做种时长（秒），确保至少经历正常 Tracker 汇报周期
@@ -117,6 +133,13 @@ class HRConfig:
     def has_site_constraints(self) -> bool:
         return bool(self.site_rules or self.invalid_patterns or self.has_unscoped_invalid_rules)
 
+    @property
+    def has_site_name_rules(self) -> bool:
+        """是否存在不带点号（依赖站点名称匹配）的站点规则或异常规则。"""
+        return any("." not in r.pattern for r in self.site_rules) or any(
+            "." not in p for p in self.invalid_patterns
+        )
+
 
 @dataclass(frozen=True)
 class HRDecision:
@@ -135,6 +158,119 @@ class HRDecision:
     passed_by: str = ""
     reason: str = ""
     site_display: str = ""
+
+
+def _domain_lookup_candidates(host: str) -> List[str]:
+    """生成从完整主机名到主域名的反查候选序列（如 tracker.sub.example.com -> ... -> example.com）。"""
+    clean = str(host or "").strip().lower().rstrip(".")
+    if not clean or "." not in clean:
+        return []
+    labels = [p for p in clean.split(".") if p]
+    if len(labels) < 2:
+        return []
+    # 纯 IPv4 地址不做截断
+    if all(part.isdigit() for part in labels):
+        return [clean]
+    candidates: List[str] = []
+    for i in range(0, len(labels) - 1):
+        cand = ".".join(labels[i:])
+        if i > 0 and cand in _COMMON_MULTI_TLDS:
+            break
+        candidates.append(cand)
+    return candidates
+
+
+class SiteNameResolver:
+    """基于 MoviePilot SitesHelper 的只读站点名反查器（单轮缓存，区分未命中与查询异常）。"""
+
+    def __init__(self, sites_helper: Any = None, *, init_failed: bool = False) -> None:
+        self._helper = sites_helper
+        self.init_failed = bool(init_failed)
+        self._cache: Dict[str, str] = {}
+        self.last_error: Optional[str] = None
+
+    def lookup_host_with_status(self, host: str) -> Tuple[str, bool]:
+        """按单个主机名（及其父域）反查索引器站名，返回 `(site_name, failed)`。
+
+        查询抛异常或初始化失败时返回 `("", True)` 且绝不将异常结果缓存为“确定未命中”。
+        """
+        if self.init_failed:
+            return "", True
+        if self._helper is None or not host:
+            return "", False
+        clean = str(host).strip().lower().rstrip(".")
+        if not clean:
+            return "", False
+        if clean in self._cache:
+            return self._cache[clean], False
+
+        resolved = ""
+        had_error = False
+        for candidate in _domain_lookup_candidates(clean):
+            if candidate in self._cache and self._cache[candidate]:
+                resolved = self._cache[candidate]
+                break
+            try:
+                info = self._helper.get_indexer(candidate)
+            except Exception as err:
+                had_error = True
+                self.last_error = str(err)
+                continue
+            name = ""
+            if isinstance(info, dict):
+                name = str(info.get("name") or "").strip()
+            elif info is not None:
+                name = str(getattr(info, "name", "") or "").strip()
+            if name:
+                resolved = name
+                self._cache[candidate] = name
+                break
+
+        if resolved:
+            self._cache[clean] = resolved
+            return resolved, False
+        if had_error:
+            return "", True
+        self._cache[clean] = ""
+        return "", False
+
+    def lookup_host(self, host: str) -> str:
+        """兼容接口：返回站名，未命中或异常返回空串。"""
+        name, _ = self.lookup_host_with_status(host)
+        return name
+
+    def resolve_all_with_status(self, hosts: Sequence[str], site_domain: str = "") -> Tuple[List[str], bool]:
+        """反查一组主机名对应的全部去重站名，同时返回是否发生过反查异常。"""
+        if self.init_failed:
+            return [], True
+        names: List[str] = []
+        seen: Set[str] = set()
+        any_failed = False
+        candidates = list(hosts)
+        if site_domain:
+            candidates.append(site_domain)
+        for host in candidates:
+            name, failed = self.lookup_host_with_status(host)
+            if failed:
+                any_failed = True
+            if name and name.casefold() not in seen:
+                seen.add(name.casefold())
+                names.append(name)
+        return names, any_failed
+
+    def resolve_all(self, hosts: Sequence[str], site_domain: str = "") -> List[str]:
+        """兼容接口：反查全部去重站名。"""
+        names, _ = self.resolve_all_with_status(hosts, site_domain=site_domain)
+        return names
+
+
+def format_site_tag(site_name: str, prefix: str = "") -> str:
+    """将站点名格式化为合法 qBittorrent 标签（去除逗号，避免 qB 拆分多个标签）。"""
+    clean_name = str(site_name or "").replace(",", "").replace("，", "").strip()
+    if not clean_name:
+        return ""
+    clean_prefix = str(prefix or "").replace(",", "").replace("，", "").strip()
+    return f"{clean_prefix}{clean_name}"
 
 
 def normalize_bool(value: Any, default: bool = False) -> bool:
@@ -330,7 +466,7 @@ def parse_hr_rules(
 
         if len(parts) > 4:
             warnings.append(
-                f"第 {lineno}行列数过多（最多 4 列，已保守保护 {pattern}）：{raw_line.strip()}"
+                f"第 {lineno} 行列数过多（最多 4 列，已保守保护 {pattern}）：{raw_line.strip()}"
             )
             invalid_patterns.append(pattern)
             continue
@@ -348,7 +484,6 @@ def parse_hr_rules(
             invalid_patterns.append(pattern)
             continue
 
-        # 检查是否出现“空第三列但填写了第四列”或空尾列导致的静默降级
         if len(parts) == 4 and not parts[3]:
             warnings.append(
                 f"第 {lineno} 行第 4 列判定模式为空（已保守保护 {pattern}）：{raw_line.strip()}"
@@ -438,12 +573,9 @@ def extract_tracker_urls(
     """提取任务关联的 Tracker URL 与有效主机名。
 
     - 先读取零开销字段 `torrent.tracker` + `torrent.magnet_uri` 的 `tr=` 参数；
-    - 当 `fetch_all_trackers=True` 且存在 qB RPC（或当前尚无有效主机名）时，
-      查询完整 Tracker 列表以防多 Tracker 种子遗漏次级 H&R/豁免站点。
+    - 当 `fetch_all_trackers=True` 且存在 qB RPC 时，查询完整 Tracker 列表，防止多 Tracker 遗漏。
 
-    返回 `(urls, hosts, has_valid_host, rpc_failed)`：
-    - `has_valid_host` 仅在至少解析出一个合法主机名时为 True（`http://` 等坏串为 False）；
-    - `rpc_failed` 在显式请求完整列表但 RPC 抛出异常时为 True，调用方必须保守拦截。
+    返回 `(urls, hosts, has_valid_host, rpc_failed)`。
     """
     urls: List[str] = []
     seen_urls: Set[str] = set()
@@ -542,10 +674,10 @@ def pattern_matches_torrent(
     pattern: str,
     hosts: Sequence[str],
     tracker_urls: Sequence[str],
-    site_name: str,
+    site_names: Sequence[str],
     site_domain: str,
 ) -> bool:
-    """判断单条 H&R 规则模式是否匹配目标任务。"""
+    """判断单条 H&R 规则模式是否匹配目标任务（支持多站点名与多主机名）。"""
     if not pattern:
         return False
     all_hosts = list(hosts)
@@ -559,9 +691,10 @@ def pattern_matches_torrent(
             return True
         return False
 
-    # 无点号模式（例如中文站名或简称）：匹配 MP3 记录的 site_name 或主机名标签段
-    if site_name and pattern in site_name.casefold():
-        return True
+    # 无点号模式（例如中文站名或简称）：匹配所有已知站名（MP3记录 + SitesHelper反查）或主机名标签段
+    for name in site_names:
+        if name and pattern in name.casefold():
+            return True
     for host in all_hosts:
         if pattern in host.split("."):
             return True
@@ -602,18 +735,11 @@ def find_config_overlaps(
     return messages
 
 
-def extract_download_added_hr_info(
+def extract_download_added_metadata(
     event_data: Dict[str, Any],
-    hr_config: HRConfig,
+    site_resolver: Optional[SiteNameResolver] = None,
 ) -> Optional[Dict[str, Any]]:
-    """从 MoviePilot DownloadAdded 事件中提取 H&R 元数据。
-
-    独立检查三类信号（任一命中即登记）：
-    1. `torrent_info.hit_and_run` 为真；
-    2. `torrent_info.labels` 命中 `hr_config.tags`；
-    3. `site_name` 或 `page_url`/`enclosure` 域名命中 `hr_config.site_rules` 或 `invalid_patterns`
-       （确保仅按中文/英文站名配置的站点规则也能独立捕获并保护）。
-    """
+    """从 MoviePilot DownloadAdded 事件中提取通用下载与站点元数据（无论是否 H&R）。"""
     if not isinstance(event_data, dict):
         return None
     torrent_hash = str(event_data.get("hash") or "").strip().lower()
@@ -627,34 +753,60 @@ def extract_download_added_hr_info(
     if torrent_info is None:
         return None
 
-    site_name = str(_read_field(torrent_info, "site_name") or "").strip()
     page_url = str(_read_field(torrent_info, "page_url") or "").strip()
     enclosure = str(_read_field(torrent_info, "enclosure") or "").strip()
     site_domain = extract_hostname(page_url) or extract_hostname(enclosure)
+    site_name = str(_read_field(torrent_info, "site_name") or "").strip()
+    if not site_name and site_domain and site_resolver is not None:
+        site_name = site_resolver.lookup_host(site_domain)
     title = str(_read_field(torrent_info, "title") or "").strip()
     downloader = str(event_data.get("downloader") or "").strip()
+    raw_hr = _read_field(torrent_info, "hit_and_run")
+    raw_labels = _read_field(torrent_info, "labels")
+
+    return {
+        "hash": torrent_hash,
+        "site_name": site_name,
+        "site_domain": site_domain,
+        "page_url": page_url,
+        "name": title,
+        "downloader": downloader,
+        "hit_and_run": normalize_bool(raw_hr, default=False),
+        "labels": list(raw_labels) if isinstance(raw_labels, (list, tuple, set)) else [],
+    }
+
+
+def extract_download_added_hr_info(
+    event_data: Dict[str, Any],
+    hr_config: HRConfig,
+    site_resolver: Optional[SiteNameResolver] = None,
+) -> Optional[Dict[str, Any]]:
+    """从 MoviePilot DownloadAdded 事件中提取 H&R 元数据；非 H&R 返回 None。"""
+    meta = extract_download_added_metadata(event_data, site_resolver=site_resolver)
+    if not meta:
+        return None
 
     sources: List[str] = []
-    raw_hr = _read_field(torrent_info, "hit_and_run")
-    if normalize_bool(raw_hr, default=False):
+    if meta["hit_and_run"]:
         sources.append("MP3(hit_and_run)")
 
-    raw_labels = _read_field(torrent_info, "labels")
-    if isinstance(raw_labels, (list, tuple, set)):
-        for label in raw_labels:
-            label_str = str(label or "").strip()
-            if label_str and label_str.casefold() in hr_config.tags_lower:
-                sources.append(f"MP3标签({label_str})")
-                break
+    for label in meta["labels"]:
+        label_str = str(label or "").strip()
+        if label_str and label_str.casefold() in hr_config.tags_lower:
+            sources.append(f"MP3标签({label_str})")
+            break
 
+    site_name = meta["site_name"]
+    site_domain = meta["site_domain"]
     if site_name or site_domain:
         site_hosts = [site_domain] if site_domain else []
+        site_names = [site_name] if site_name else []
         matched_site_rule = any(
-            pattern_matches_torrent(rule.pattern, site_hosts, [], site_name, site_domain)
+            pattern_matches_torrent(rule.pattern, site_hosts, [], site_names, site_domain)
             for rule in hr_config.site_rules
         )
         matched_invalid_rule = any(
-            pattern_matches_torrent(pat, site_hosts, [], site_name, site_domain)
+            pattern_matches_torrent(pat, site_hosts, [], site_names, site_domain)
             for pat in hr_config.invalid_patterns
         )
         if matched_site_rule or matched_invalid_rule:
@@ -664,14 +816,38 @@ def extract_download_added_hr_info(
         return None
 
     return {
-        "hash": torrent_hash,
+        "hash": meta["hash"],
         "site_name": site_name,
         "site_domain": site_domain,
-        "page_url": page_url,
-        "name": title,
-        "downloader": downloader,
+        "page_url": meta["page_url"],
+        "name": meta["name"],
+        "downloader": meta["downloader"],
         "source": "+".join(sources),
     }
+
+
+def compute_unused_tags(
+    all_tags: Iterable[str],
+    used_tags: Iterable[str],
+    protected_tags: Iterable[str],
+) -> List[str]:
+    """计算可安全删除的 qB 孤儿空标签（绝不删除在用标签或受保护标签）。"""
+    used_lower = {str(t).strip().casefold() for t in used_tags if str(t).strip()}
+    protected_lower = {str(t).strip().casefold() for t in protected_tags if str(t).strip()}
+    protected_lower.update(BUILTIN_PROTECTED_TAGS)
+
+    unused: List[str] = []
+    seen: Set[str] = set()
+    for raw in all_tags:
+        tag = str(raw or "").strip()
+        if not tag:
+            continue
+        key = tag.casefold()
+        if key in seen or key in used_lower or key in protected_lower:
+            continue
+        seen.add(key)
+        unused.append(tag)
+    return unused
 
 
 def _evaluate_single_rule(
@@ -768,12 +944,23 @@ def evaluate_hr_status(
     hr_record: Optional[Dict[str, Any]],
     hr_config: HRConfig,
     delay_seconds: int = 0,
+    resolved_site_names: Sequence[str] = (),
+    site_lookup_failed: bool = False,
 ) -> HRDecision:
     """判定单个任务是否为 H&R 以及是否已严格过关可放行清理。"""
     hosts = list(tracker_hosts)
-    site_name = str((hr_record or {}).get("site_name") or "").strip()
+    record_site_name = str((hr_record or {}).get("site_name") or "").strip()
     site_domain = str((hr_record or {}).get("site_domain") or "").strip().lower()
-    site_display = site_name or (hosts[0] if hosts else site_domain) or "未知站点"
+
+    site_names: List[str] = []
+    seen_sn: Set[str] = set()
+    for name in [record_site_name, *resolved_site_names]:
+        cleaned = str(name or "").strip()
+        if cleaned and cleaned.casefold() not in seen_sn:
+            seen_sn.add(cleaned.casefold())
+            site_names.append(cleaned)
+
+    site_display = (site_names[0] if site_names else "") or (hosts[0] if hosts else site_domain) or "未知站点"
     seeding_seconds = parse_non_negative_int(_read_field(torrent, "seeding_time"))
     ratio = parse_non_negative_float(_read_field(torrent, "ratio"))
 
@@ -801,11 +988,11 @@ def evaluate_hr_status(
 
     matched_invalid = [
         pat for pat in hr_config.invalid_patterns
-        if pattern_matches_torrent(pat, hosts, tracker_urls, site_name, site_domain)
+        if pattern_matches_torrent(pat, hosts, tracker_urls, site_names, site_domain)
     ]
     matched_rules = [
         rule for rule in hr_config.site_rules
-        if pattern_matches_torrent(rule.pattern, hosts, tracker_urls, site_name, site_domain)
+        if pattern_matches_torrent(rule.pattern, hosts, tracker_urls, site_names, site_domain)
     ]
 
     if matched_invalid:
@@ -841,6 +1028,19 @@ def evaluate_hr_status(
             seeding_seconds=seeding_seconds,
             ratio=ratio,
             reason=reason,
+            site_display=site_display,
+        )
+
+    # 3.5 存在依赖站点名称匹配的规则且 SitesHelper 反查异常 → 绝不降级为普通任务或宽松默认规则
+    if hr_config.has_site_name_rules and site_lookup_failed:
+        return HRDecision(
+            is_hr=True,
+            allow_delete=False,
+            status="blocked_site_lookup_failed",
+            sources=tuple(sources) or ("站名反查异常",),
+            seeding_seconds=seeding_seconds,
+            ratio=ratio,
+            reason="SitesHelper 站点名反查异常，存在按站名配置的 H&R 规则，保守跳过",
             site_display=site_display,
         )
 

@@ -87,15 +87,16 @@
     }
   },
   "QBAutoClean": {
-    "name": "QB 自动清理",
-    "description": "自动删除 qBittorrent 中已完成的任务（仅删任务、保留数据文件），支持自动识别 H&R 种子并在分享期满后安全清理，支持永久豁免标签/站点与执行周期；静默运行不推送消息。",
+    "name": "QB 任务管家",
+    "description": "qBittorrent 一体化任务管家：自动打站点标签、自动识别 H&R 种子并在分享期满后安全清理（仅删任务、保留数据文件）、顺手回收孤儿空标签；静默运行不推送消息。",
     "labels": "下载管理，做种",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "icon": "https://raw.githubusercontent.com/yyhoworks/MoviePilot-Plugins/main/icons/qbautoclean.png",
     "author": "Felix Yang",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.2.0": "展示名升级为「QB 任务管家」（保留底层 ID QBAutoClean 无缝更新），轻量融合站点标签与孤儿空标签回收（可替代下载任务分类与标签插件）：接入 MP3 SitesHelper 只读反查存量及多 Tracker 种子中文站名，增强中文站名 H&R 规则识别；新增「自动打站点标签」（支持自定义前缀、DownloadAdded 与 H&R 合并单次打标、巡检自动补打且不为待删任务无效打标）与「清理孤儿空标签」（二次回读任务列表、自动跳过内置及豁免/HR 保护标签、演练模式不写不删）。",
       "v1.1.0": "新增 H&R 自动识别与满期安全清理：监听 MP3 DownloadAdded 自动捕获 hit_and_run 种子并可选补打 qB H&R 标签，同时支持 qB 标签与按站点自定义 H&R 考核规则；严格按 qB 真实累计做种时长（seeding_time）叠加安全缓冲判定满期，可选配合分享率及 Tracker 汇报保底时长；缺失做种时长/规则格式错误/Tracker 未知一律保守保护；兼容 qB 5.x stopped* 暂停状态与校验/移动等不安全状态跳过；详情页新增 H&R 保护监控表与永久豁免重叠提示。",
       "v1.0.0": "初始版本：静默删除 qBittorrent 已完成任务（仅删任务、保留文件），支持豁免标签/站点、跳过暂停、演练模式与 /qbclean 命令。"
     }

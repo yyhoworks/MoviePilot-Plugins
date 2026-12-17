@@ -26,6 +26,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "hr_ratio_mode": "or",
     "hr_unknown_site_policy": "default_rule",
     "hr_site_rules": "",
+    # 轻量站点标签与空标签回收（替代重型分类标签插件）
+    "site_tag_enabled": False,
+    "site_tag_prefix": "",
+    "clean_unused_tags": False,
 }
 
 
@@ -105,6 +109,31 @@ def build_form(
                 },
                 {
                     'component': 'VCol',
+                    'props': {'cols': 12, 'md': 3},
+                    'content': [
+                        {
+                            'component': 'VSwitch',
+                            'props': {'model': 'site_tag_enabled', 'label': '自动打站点标签'}
+                        }
+                    ]
+                },
+                {
+                    'component': 'VCol',
+                    'props': {'cols': 12, 'md': 3},
+                    'content': [
+                        {
+                            'component': 'VSwitch',
+                            'props': {'model': 'clean_unused_tags', 'label': '清理孤儿空标签'}
+                        }
+                    ]
+                },
+            ]
+        },
+        {
+            'component': 'VRow',
+            'content': [
+                {
+                    'component': 'VCol',
                     'props': {'cols': 12, 'md': 6},
                     'content': [
                         {
@@ -116,6 +145,22 @@ def build_form(
                                 'multiple': True,
                                 'clearable': True,
                                 'hint': '留空 = 全部已启用的 qBittorrent 实例',
+                                'persistent-hint': True,
+                            }
+                        }
+                    ]
+                },
+                {
+                    'component': 'VCol',
+                    'props': {'cols': 12, 'md': 6},
+                    'content': [
+                        {
+                            'component': 'VTextField',
+                            'props': {
+                                'model': 'site_tag_prefix',
+                                'label': '站点标签前缀（可选）',
+                                'placeholder': '留空直接打站点名，例如 站点:',
+                                'hint': '开启「自动打站点标签」时生效，自动合并 MP3 事件与 SitesHelper 反查站名',
                                 'persistent-hint': True,
                             }
                         }
@@ -390,8 +435,8 @@ def build_form(
                                 'text': (
                                     '删除仅移除任务本身、保留全部数据文件（媒体库硬链接不受影响）。'
                                     'H&R 识别与保护始终开启；关闭「启用 H&R 满期清理」时已识别的 H&R 任务会保持保护而不自动删除。'
-                                    '开启后严格以 qB 真实累计做种时长（seeding_time）叠加安全缓冲判定满期，缺失字段或异常规则一律保守跳过；'
-                                    '升级前已下载且未打 H&R 标签的历史任务，建议将其站点写入上方「站点 H&R 考核规则」。'
+                                    '开启「自动打站点标签」与「清理孤儿空标签」可替代下载任务分类与标签插件的站点打标与空标签清理功能，'
+                                    '空标签清理会自动跳过 H&R、保留、MOVIEPILOT 等内置及已配置的豁免/HR 标签。'
                                     '本插件静默运行，仅记录日志与详情页摘要。'
                                 )
                             }

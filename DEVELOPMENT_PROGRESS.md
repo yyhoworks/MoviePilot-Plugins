@@ -1,5 +1,26 @@
 ---
 
+# QB 任务管家（QBAutoClean）v1.2.0 轻量融合站点标签与孤儿空标签清理（2026-12-17）
+
+## 背景
+
+`QBAutoClean` v1.1.0 已具备三路 H&R 自动识别与满期安全清理能力；原官方 `DownloadSiteTag`（下载任务分类与标签）中真正高频有用的仅剩「自动打站点标签」与「清理 qB 孤儿空标签」。按方案 B 将这两项轻量能力融合进 `QBAutoClean` 并更名展示名为 **「QB 任务管家」**（保留底层插件 ID `QBAutoClean` 与目录 `plugins.v3/qbautoclean/`，生产机可直接无缝更新继承既有配置与记录；不引入剧名标签、TMDB 识别、分类和 Transmission 重包袱），卸载 `DownloadSiteTag` 后单插件即可闭环。
+
+## 本轮更新
+
+- **展示名升级**：插件展示名称更新为 **「QB 任务管家」**，保留底层插件 ID `QBAutoClean`、目录与配置前缀，支持无缝平滑更新。
+- **SitesHelper 只读站名反查（`hr_rules.py`）**：新增 `SiteNameResolver`（基于 `app.sdk.network.SitesHelper`，支持子域名逐级回溯主域名、避开 `.co.uk` 等公共后缀、单轮缓存）。明确区分“确定未命中”与“查询异常”，绝不将异常结果缓存为未命中；存在按站名配置的 H&R 规则且反查异常时强制 fail-closed 保守跳过（即使关闭满期清理也不放行）。
+- **自动打站点标签（默认关闭）**：新增 `site_tag_enabled` 与 `site_tag_prefix` 配置项。`DownloadAdded` 事件与 H&R 标签合并单次 RPC 写入；非 H&R 新任务若因 qB 5.x 索引延迟未能即时打标，单独落盘至 `pending_site_tags`（与 `hr_records` 完全隔离，24h 过期回收）待巡检补打；定时巡检支持按需拉取次级 Tracker 反查站名并刷新补标队列，同时跳过本轮待删任务与演练模式。
+- **清理孤儿空标签（默认关闭）**：新增 `clean_unused_tags` 配置项。引入独立 `_tag_ops_lock` 与 10 分钟近期打标保护表，将并发事件打标与孤儿空标签清理串行协调（与 `_records_lock` 零嵌套防死锁）；二次回读 qB 任务列表，仅删除无任何任务使用且不在受保护集合内的全局标签定义；空任务列表、查询报错或任一任务缺失 `tags` 字段时一律保守跳过。
+
+## 验证
+
+- `python -m py_compile __init__.py hr_rules.py views.py` 通过。
+- `cd plugins.v3/qbautoclean && python -m pytest -v`：**46 条用例全绿**（覆盖 v1.1.0 全部 34 条用例 + v1.2.0 的 12 条新增与 Codex 审查回归用例：含 `SitesHelper` 抛异常 fail-closed、并发 `DownloadAdded` 站点标签不被空标签清理误删、非 H&R 索引延迟 `pending_site_tags` 补打、次级 Tracker 站名补标等）。
+- `git diff --check` 零警告通过；Codex 只读审查 4 项（2 P1 + 2 P2）已全部闭环修复。
+
+---
+
 # QBAutoClean v1.1.0 H&R 自动识别与满期安全清理（2026-12-17）
 
 ## 背景

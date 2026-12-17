@@ -453,3 +453,39 @@ class TestEvaluateHRStatus:
         cfg = self._base_config(tags=("H&R", "HR"), site_rules=(rule,))
         overlaps = hr_rules.find_config_overlaps(["H&R", "保留"], ["example.com"], cfg)
         assert len(overlaps) == 2
+
+
+class TestSiteResolverAndUnusedTags:
+    def test_site_name_resolver_walks_parent_domain_and_caches(self):
+        from tests.stubs import FakeSitesHelper
+
+        FakeSitesHelper.reset()
+        FakeSitesHelper.register("example.com", "示例站A")
+        FakeSitesHelper.register("site.co.uk", "英伦站")
+        resolver = hr_rules.SiteNameResolver(FakeSitesHelper())
+
+        assert resolver.lookup_host("ipv6.tracker.example.com") == "示例站A"
+        assert resolver.lookup_host("sub.site.co.uk") == "英伦站"
+        assert resolver.lookup_host("unknown.co.uk") == ""
+        # 不应查询公共后缀 co.uk 本身
+        assert "co.uk" not in FakeSitesHelper.calls
+
+        # 二次命中缓存不重复查 SitesHelper
+        prev_calls = len(FakeSitesHelper.calls)
+        assert resolver.lookup_host("ipv6.tracker.example.com") == "示例站A"
+        assert len(FakeSitesHelper.calls) == prev_calls
+
+        # resolve_all 返回多 Tracker 的全部去重站名
+        names = resolver.resolve_all(["ipv6.tracker.example.com", "sub.site.co.uk"])
+        assert names == ["示例站A", "英伦站"]
+
+    def test_format_site_tag_sanitizes_commas(self):
+        assert hr_rules.format_site_tag("测试,站点", "站点:") == "站点:测试站点"
+        assert hr_rules.format_site_tag("   ", "站点:") == ""
+
+    def test_compute_unused_tags_protects_builtin_and_configured_tags(self):
+        all_tags = ["MOVIEPILOT", "H&R", "保留", "自定义豁免", "在用站点", "孤儿站点A", "孤儿剧名B"]
+        used = ["在用站点"]
+        protected = ["自定义豁免"]
+        unused = hr_rules.compute_unused_tags(all_tags, used, protected)
+        assert unused == ["孤儿站点A", "孤儿剧名B"]

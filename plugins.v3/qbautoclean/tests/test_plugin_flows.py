@@ -11,6 +11,7 @@ from tests.stubs import (
     FakeDownloaderHelper,
     FakeEvent,
     FakeQBClient,
+    FakeSitesHelper,
     FakeTorrent,
     load_plugin_package,
     logger,
@@ -23,9 +24,11 @@ QBAutoClean = pkg.QBAutoClean
 @pytest.fixture(autouse=True)
 def _reset_env():
     FakeDownloaderHelper.reset()
+    FakeSitesHelper.reset()
     logger.clear()
     yield
     FakeDownloaderHelper.reset()
+    FakeSitesHelper.reset()
 
 
 def _make_plugin(config: dict) -> QBAutoClean:
@@ -614,3 +617,319 @@ class TestSafetyAndUpgradeCompatibility:
 
         plugin.handle_command(FakeEvent({"action": "qbautoclean", "arg_str": "run", "channel": "tg", "user": "u1"}))
         assert [t.hash for t in client.torrents] == ["cmd1"]
+
+
+class TestSiteTaggingAndUnusedTags:
+    def test_sites_helper_enables_chinese_site_name_hr_rule_for_legacy_and_multitracker(self):
+        now = int(time.time())
+        FakeSitesHelper.register("legacy-hr.example.com", "老站中文名")
+        FakeSitesHelper.register("secondary-hr.example.org", "次级中文站")
+
+        # 1. 升级前存量老种子：无 hr_records、无 H&R 标签，仅 Tracker 域名反查出中文站名
+        t_legacy = FakeTorrent(
+            hash="leg1",
+            name="Legacy.Chinese.HR",
+            completion_on=now - 100 * 3600,
+            seeding_time=50 * 3600,
+            tags="MOVIEPILOT",
+            tracker="https://tracker.legacy-hr.example.com/announce",
+        )
+        # 2. 多 Tracker 种子：主 Tracker 为普通站，次级 Tracker 反查出中文 H&R 站名
+        t_multi = FakeTorrent(
+            hash="leg2",
+            name="Multi.Chinese.HR",
+            completion_on=now - 100 * 3600,
+            seeding_time=10 * 3600,
+            tags="MOVIEPILOT",
+            tracker="https://public.example.net/announce",
+            _trackers_rpc=[
+                {"tier": 0, "url": "https://public.example.net/announce"},
+                {"tier": 1, "url": "https://ipv6.secondary-hr.example.org/announce"},
+            ],
+        )
+        client = FakeQBClient([t_legacy, t_multi])
+        FakeDownloaderHelper.register("QB", client)
+
+        plugin = _make_plugin({
+            "enabled": True,
+            "delay_minutes": 30,
+            "hr_enabled": True,
+            "hr_buffer_hours": 6,
+            "hr_site_rules": "老站中文名 | 120\n次级中文站 | 72",
+        })
+
+        _, deleted = plugin._run_clean(dry_run=False)
+        assert deleted == []
+        assert {t.hash for t in client.torrents} == {"leg1", "leg2"}
+        wl = plugin.get_data("hr_watchlist")
+        assert wl["total"] == 2
+        assert {item["site"] for item in wl["items"]} == {"老站中文名", "次级中文站"}
+
+    def test_download_added_merges_hr_and_site_tags_in_single_rpc(self):
+        now = int(time.time())
+        t_hr = FakeTorrent(hash="mhr1", name="HR.SiteTag", completion_on=now - 7200, seeding_time=0, tags="MOVIEPILOT")
+        t_norm = FakeTorrent(hash="mnorm1", name="Norm.SiteTag", completion_on=now - 7200, seeding_time=0, tags="MOVIEPILOT")
+        client = FakeQBClient([t_hr, t_norm])
+        FakeDownloaderHelper.register("QB", client)
+
+        plugin = _make_plugin({
+            "enabled": True,
+            "hr_enabled": True,
+            "hr_auto_tag": True,
+            "site_tag_enabled": True,
+            "site_tag_prefix": "站:",
+        })
+
+        # H&R 任务合并为单次 RPC 同时打 H&R 与站点标签
+        plugin.on_download_added(_hr_download_event("mhr1", hit_and_run=True, site_name="极光站", downloader="QB"))
+        assert len(client.tag_calls) == 1
+        assert client.tag_calls[0] == ("mhr1", ["H&R", "站:极光站"])
+        assert set(t_hr.tags.split(",")) >= {"H&R", "站:极光站"}
+
+        # 非 H&R 任务同样实时打站点标签，但不写 hr_records
+        plugin.on_download_added(_hr_download_event("mnorm1", hit_and_run=False, site_name="普通站", downloader="QB"))
+        assert len(client.tag_calls) == 2
+        assert client.tag_calls[1] == ("mnorm1", ["站:普通站"])
+        assert "qb::mnorm1" not in (plugin.get_data("hr_records") or {})
+
+    def test_scheduled_site_tag_backfill_skips_deleted_torrents_and_respects_dry_run(self):
+        now = int(time.time())
+        FakeSitesHelper.register("keep.example.com", "保留站")
+        FakeSitesHelper.register("drop.example.com", "待删站")
+
+        t_keep = FakeTorrent(
+            hash="sk1",
+            name="Keep.Seeding",
+            completion_on=now - 7200,
+            seeding_time=100,
+            tags="MOVIEPILOT,H&R",
+            tracker="https://tracker.keep.example.com/announce",
+        )
+        t_drop = FakeTorrent(
+            hash="sd1",
+            name="Drop.Normal",
+            completion_on=now - 7200,
+            seeding_time=7200,
+            tags="MOVIEPILOT",
+            tracker="https://tracker.drop.example.com/announce",
+        )
+        client = FakeQBClient([t_keep, t_drop])
+        FakeDownloaderHelper.register("QB", client)
+
+        plugin = _make_plugin({
+            "enabled": True,
+            "delay_minutes": 30,
+            "hr_enabled": True,
+            "hr_default_seed_hours": 72,
+            "site_tag_enabled": True,
+            "site_tag_prefix": "",
+        })
+
+        # 演练模式不写任何标签也不删任务
+        plugin._run_clean(dry_run=True)
+        assert client.tag_calls == []
+        assert len(client.torrents) == 2
+
+        # 正式执行：删除 t_drop，只给留下的 t_keep 补打站点标签，不为待删任务白打标
+        summary, deleted = plugin._run_clean(dry_run=False)
+        assert deleted == ["Drop.Normal"]
+        assert client.tag_calls == [("sk1", ["保留站"])]
+        assert "保留站" in t_keep.tags.split(",")
+        assert "站标 1" in summary
+
+    def test_clean_unused_tags_removes_orphans_and_protects_system_and_active_tags(self):
+        now = int(time.time())
+        t_keep = FakeTorrent(
+            hash="u_keep",
+            name="Keep.HR",
+            completion_on=now - 7200,
+            seeding_time=100,
+            tags="MOVIEPILOT,H&R,在用站",
+        )
+        t_del = FakeTorrent(
+            hash="u_del",
+            name="Del.OldSite",
+            completion_on=now - 7200,
+            seeding_time=7200,
+            tags="MOVIEPILOT,已清空旧站",
+        )
+        client = FakeQBClient(
+            [t_keep, t_del],
+            global_tags=["MOVIEPILOT", "H&R", "保留", "自定义保留", "在用站", "已清空旧站", "僵尸剧名"],
+        )
+        FakeDownloaderHelper.register("QB", client)
+
+        plugin = _make_plugin({
+            "enabled": True,
+            "delay_minutes": 30,
+            "exclude_tags": "保留,自定义保留",
+            "hr_enabled": True,
+            "hr_default_seed_hours": 72,
+            "clean_unused_tags": True,
+        })
+
+        # 演练模式只报数量，不调删除标签接口
+        dry_summary, _ = plugin._run_clean(dry_run=True)
+        assert client.deleted_tag_calls == []
+        assert "演练清孤儿标 1" in dry_summary  # 演练时 t_del 未删，仅“僵尸剧名”为孤儿
+
+        # 正式执行：删除 t_del 后，“已清空旧站”和“僵尸剧名”均成孤儿被清理；受保护标签完好
+        summary, deleted = plugin._run_clean(dry_run=False)
+        assert deleted == ["Del.OldSite"]
+        assert len(client.deleted_tag_calls) == 1
+        ids_arg, tags_arg = client.deleted_tag_calls[0]
+        assert ids_arg is None
+        assert set(tags_arg) == {"已清空旧站", "僵尸剧名"}
+        assert set(client.global_tags) == {"MOVIEPILOT", "H&R", "保留", "自定义保留", "在用站"}
+        assert "清孤儿标 2" in summary
+
+    def test_clean_unused_tags_skips_when_any_torrent_has_missing_tags_or_empty_list(self):
+        now = int(time.time())
+        t_bad = FakeTorrent(hash="b1", name="MissingTags", completion_on=now - 10, seeding_time=0, tags=None)
+        client = FakeQBClient([t_bad], global_tags=["孤儿旧标"])
+        FakeDownloaderHelper.register("QB", client)
+
+        plugin = _make_plugin({
+            "enabled": True,
+            "delay_minutes": 30,
+            "clean_unused_tags": True,
+        })
+        plugin._run_clean(dry_run=False)
+        assert client.deleted_tag_calls == []
+        assert client.global_tags == ["孤儿旧标"]
+
+        # 下载器全空时也不清全局标签（防瞬时空响应误清）
+        client_empty = FakeQBClient([], global_tags=["孤儿旧标"])
+        FakeDownloaderHelper.register("QB", client_empty)
+        plugin._run_clean(dry_run=False)
+        assert client_empty.deleted_tag_calls == []
+        assert client_empty.global_tags == ["孤儿旧标"]
+
+    def test_v12_codex1_site_lookup_exception_fails_closed_even_when_hr_disabled(self):
+        now = int(time.time())
+        FakeSitesHelper.register("demo-hr.example.com", "DemoHR")
+        t_hr = FakeTorrent(
+            hash="sl1",
+            name="SiteLookup.HR",
+            completion_on=now - 100 * 3600,
+            seeding_time=10 * 3600,
+            tags="MOVIEPILOT",
+            tracker="https://tracker.demo-hr.example.com/announce",
+        )
+        client = FakeQBClient([t_hr])
+        FakeDownloaderHelper.register("QB", client)
+
+        for hr_enabled_val in (True, False):
+            plugin = _make_plugin({
+                "enabled": True,
+                "delay_minutes": 30,
+                "hr_enabled": hr_enabled_val,
+                "hr_site_rules": "DemoHR | 120",
+            })
+            # 第一轮正常反查保护
+            FakeSitesHelper.raise_on_lookup = False
+            _, del1 = plugin._run_clean(dry_run=False)
+            assert del1 == []
+            assert len(client.torrents) == 1
+
+            # 第二轮 SitesHelper 抛异常：绝不能放行删除
+            FakeSitesHelper.raise_on_lookup = True
+            _, del2 = plugin._run_clean(dry_run=False)
+            assert del2 == []
+            assert len(client.torrents) == 1
+
+    def test_v12_codex2_concurrent_download_added_tag_not_deleted_by_unused_tag_cleanup(self):
+        now = int(time.time())
+        t_keep = FakeTorrent(hash="k1", name="Keep.HR", completion_on=now - 7200, seeding_time=100, tags="MOVIEPILOT,H&R")
+        t_new = FakeTorrent(hash="new1", name="BrandNew.Movie", completion_on=0, progress=0.1, seeding_time=0, tags="MOVIEPILOT")
+
+        plugin = _make_plugin({
+            "enabled": True,
+            "delay_minutes": 30,
+            "hr_enabled": True,
+            "site_tag_enabled": True,
+            "clean_unused_tags": True,
+        })
+
+        # 即使在巡检刚拿完任务列表前/期间新任务通过 DownloadAdded 获得 DemoSite 标签，
+        # 近期打标保护集合与标签锁保证 DemoSite 不会被空标签清理删掉
+        client = FakeQBClient([t_keep, t_new], global_tags=["MOVIEPILOT", "H&R", "DemoSite", "真孤儿标"])
+        FakeDownloaderHelper.register("QB", client)
+
+        plugin.on_download_added(_hr_download_event("new1", hit_and_run=False, site_name="DemoSite", downloader="QB"))
+        # 模拟回读快照里尚不包含 t_new 的 DemoSite 标签（例如 qB 索引延迟）
+        t_new.tags = "MOVIEPILOT"
+        plugin._run_clean(dry_run=False)
+
+        assert "DemoSite" in client.global_tags
+        assert "真孤儿标" not in client.global_tags
+
+    def test_v12_codex3_non_hr_pending_site_tag_persists_across_qb5_indexing_delay(self):
+        now = int(time.time())
+        t_norm = FakeTorrent(
+            hash="pnorm1",
+            name="Delayed.Normal.Movie",
+            completion_on=0,
+            progress=0.5,
+            seeding_time=0,
+            tags="MOVIEPILOT",
+            # Tracker 域名无法通过 SitesHelper 反查，完全依赖事件里的 site_name
+            tracker="https://cdn-unrelated.example.net/announce",
+        )
+        client = FakeQBClient([t_norm], unindexed_hashes={"pnorm1"})
+        FakeDownloaderHelper.register("QB", client)
+
+        plugin = _make_plugin({
+            "enabled": True,
+            "site_tag_enabled": True,
+            "site_tag_prefix": "站:",
+        })
+
+        # 事件触发时 qB 5.x 尚未索引，立即打标跳过，但待补站点标签应持久化（且不写进 hr_records）
+        plugin.on_download_added(
+            _hr_download_event(
+                "pnorm1",
+                hit_and_run=False,
+                site_name="独有站名",
+                page_url="https://web.example.com/t/1",
+                downloader="QB",
+            )
+        )
+        assert "qb::pnorm1" not in (plugin.get_data("hr_records") or {})
+        assert "qb::pnorm1" in (plugin.get_data("pending_site_tags") or {})
+
+        # 恢复索引后巡检成功补打站点标签，并清理 pending_site_tags
+        client.unindexed_hashes.clear()
+        plugin._run_clean(dry_run=False)
+        assert "站:独有站名" in t_norm.tags.split(",")
+        assert "qb::pnorm1" not in (plugin.get_data("pending_site_tags") or {})
+
+    def test_v12_codex4_secondary_tracker_site_name_is_also_backfill_tagged(self):
+        now = int(time.time())
+        FakeSitesHelper.register("sec-site.example.org", "次级站")
+        t_multi = FakeTorrent(
+            hash="sec1",
+            name="Secondary.SiteTag.Movie",
+            completion_on=now - 100 * 3600,
+            seeding_time=10 * 3600,
+            tags="MOVIEPILOT",
+            tracker="https://unregistered-primary.example.com/announce",
+            _trackers_rpc=[
+                {"tier": 0, "url": "https://unregistered-primary.example.com/announce"},
+                {"tier": 1, "url": "https://tracker.sec-site.example.org/announce"},
+            ],
+        )
+        client = FakeQBClient([t_multi])
+        FakeDownloaderHelper.register("QB", client)
+
+        plugin = _make_plugin({
+            "enabled": True,
+            "delay_minutes": 30,
+            "hr_enabled": True,
+            "hr_site_rules": "次级站 | 120",
+            "site_tag_enabled": True,
+        })
+
+        plugin._run_clean(dry_run=False)
+        assert len(client.torrents) == 1
+        assert "次级站" in t_multi.tags.split(",")

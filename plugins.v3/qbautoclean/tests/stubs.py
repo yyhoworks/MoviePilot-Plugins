@@ -8,7 +8,7 @@ import sys
 import types
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -103,6 +103,34 @@ class FakePluginBase:
         self.sent_messages.append(dict(kwargs))
 
 
+class FakeSitesHelper:
+    """模拟 app.sdk.network.SitesHelper 的只读索引器反查。"""
+
+    indexers: Dict[str, Dict[str, Any]] = {}
+    calls: List[str] = []
+    raise_on_lookup: bool = False
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.indexers = {}
+        cls.calls = []
+        cls.raise_on_lookup = False
+
+    @classmethod
+    def register(cls, domain: str, name: str) -> None:
+        cls.indexers[domain.strip().lower()] = {"domain": domain.strip().lower(), "name": name}
+
+    def get_indexer(self, domain: str) -> Optional[Dict[str, Any]]:
+        key = str(domain or "").strip().lower()
+        self.__class__.calls.append(key)
+        if self.__class__.raise_on_lookup:
+            raise RuntimeError("SitesHelper lookup failure")
+        return copy.deepcopy(self.__class__.indexers.get(key))
+
+    def get_indexers(self) -> List[Dict[str, Any]]:
+        return [copy.deepcopy(v) for v in self.__class__.indexers.values()]
+
+
 @dataclass
 class FakeTorrent:
     hash: str
@@ -131,6 +159,11 @@ class FakeQbc:
                 return list(t._trackers_rpc or [])
         return []
 
+    def torrents_tags(self) -> List[str]:
+        if self._client._tags_rpc_error:
+            raise RuntimeError("tags RPC failed")
+        return list(self._client.global_tags)
+
 
 class FakeQBClient:
     def __init__(
@@ -141,8 +174,11 @@ class FakeQBClient:
         get_error: bool = False,
         delete_ok: bool = True,
         tag_ok: bool = True,
+        delete_tag_ok: bool = True,
         tracker_rpc_error: bool = False,
-        unindexed_hashes: Optional[set] = None,
+        tags_rpc_error: bool = False,
+        unindexed_hashes: Optional[Set[str]] = None,
+        global_tags: Optional[List[str]] = None,
         on_get_torrents: Optional[Callable[[], None]] = None,
     ) -> None:
         self.torrents: List[FakeTorrent] = list(torrents or [])
@@ -150,13 +186,29 @@ class FakeQBClient:
         self._get_error = get_error
         self._delete_ok = delete_ok
         self._tag_ok = tag_ok
+        self._delete_tag_ok = delete_tag_ok
         self._tracker_rpc_error = tracker_rpc_error
+        self._tags_rpc_error = tags_rpc_error
         self.unindexed_hashes = set(unindexed_hashes or set())
         self.on_get_torrents = on_get_torrents
         self.deleted_calls: List[Tuple[bool, List[str]]] = []
         self.tag_calls: List[Tuple[Any, List[str]]] = []
+        self.deleted_tag_calls: List[Tuple[Any, Any]] = []
         self.tracker_rpc_calls: List[str] = []
+        self.global_tags: List[str] = list(global_tags) if global_tags is not None else self._derive_global_tags()
         self.qbc = FakeQbc(self)
+
+    def _derive_global_tags(self) -> List[str]:
+        seen: Set[str] = set()
+        out: List[str] = []
+        for t in self.torrents:
+            if isinstance(t.tags, str):
+                for part in t.tags.split(","):
+                    tok = part.strip()
+                    if tok and tok not in seen:
+                        seen.add(tok)
+                        out.append(tok)
+        return out
 
     def is_inactive(self) -> bool:
         return self._inactive
@@ -178,7 +230,6 @@ class FakeQBClient:
                 if t.hash.lower() in want and t.hash.lower() not in self.unindexed_hashes
             ]
             return matched, False
-        # 返回快照拷贝，更贴近真实 RPC 语义
         return [copy.copy(t) for t in self.torrents], False
 
     def set_torrents_tag(self, ids: Any, tags: List[str]) -> bool:
@@ -186,6 +237,9 @@ class FakeQBClient:
         if not self._tag_ok:
             return False
         want = {ids.lower()} if isinstance(ids, str) else {str(i).lower() for i in ids}
+        for tag in tags:
+            if tag and tag not in self.global_tags:
+                self.global_tags.append(tag)
         for t in self.torrents:
             if t.hash.lower() in want:
                 existing = [p.strip() for p in str(t.tags or "").split(",") if p.strip()]
@@ -193,6 +247,19 @@ class FakeQBClient:
                     if tag not in existing:
                         existing.append(tag)
                 t.tags = ",".join(existing)
+        return True
+
+    def delete_torrents_tag(self, ids: Optional[Any], tag: Any) -> bool:
+        self.deleted_tag_calls.append((ids, list(tag) if isinstance(tag, list) else tag))
+        if not self._delete_tag_ok:
+            return False
+        to_drop = {t.strip() for t in (tag if isinstance(tag, list) else str(tag).split(",")) if t.strip()}
+        self.global_tags = [t for t in self.global_tags if t not in to_drop]
+        # 与真实 qBittorrent deleteTags 行为一致：删除全局标签时会从所有任务移除同名标签
+        for t in self.torrents:
+            if isinstance(t.tags, str) and t.tags:
+                kept = [p.strip() for p in t.tags.split(",") if p.strip() and p.strip() not in to_drop]
+                t.tags = ",".join(kept)
         return True
 
     def delete_torrents(self, delete_file: bool, ids: List[str]) -> bool:
@@ -275,11 +342,15 @@ def install_stubs() -> None:
     logging_mod = _ensure_mod("app.sdk.logging")
     logging_mod.logger = logger  # type: ignore[attr-defined]
 
+    network_mod = _ensure_mod("app.sdk.network")
+    network_mod.SitesHelper = FakeSitesHelper  # type: ignore[attr-defined]
+
     services_mod = _ensure_mod("app.sdk.services")
     services_mod.DownloaderHelper = FakeDownloaderHelper  # type: ignore[attr-defined]
 
     sdk_mod.events = events_mod  # type: ignore[attr-defined]
     sdk_mod.logging = logging_mod  # type: ignore[attr-defined]
+    sdk_mod.network = network_mod  # type: ignore[attr-defined]
     sdk_mod.services = services_mod  # type: ignore[attr-defined]
 
     app_mod.plugins = plugins_mod  # type: ignore[attr-defined]
