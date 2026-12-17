@@ -1,5 +1,35 @@
 ---
 
+# QBAutoClean v1.1.0 H&R 自动识别与满期安全清理（2026-12-17）
+
+## 背景
+
+v1.0.0 仅将 `H&R` 标签与部分站点放进永久豁免名单，不会在 H&R 做种考核期满后自动清理。本轮基于 MoviePilot v3 已有事件与 qBittorrent 本地数据（零站点外网爬取），增加 H&R 自动识别、按站点/默认规则考核与满期安全清理，并经 Codex 只读审查后补齐全部 12 项 fail-closed 安全边界。
+
+## 本轮更新
+
+- **模块化拆分**：将纯规则与判定逻辑拆至 `hr_rules.py`，配置表单与详情页拆至 `views.py`，`__init__.py` 保持瘦壳。
+- **三路自动识别 H&R（保护始终开启）**：
+  1. 监听 `EventType.DownloadAdded`，读取 MP3 `context.torrent_info.hit_and_run`、种子 `labels` 以及 `site_name`/`site_domain` 命中站点规则，先落盘保护再按需向 qB 补打 `H&R` 标签（含针对 qB 5.x 索引延迟的巡检惰性补打）；
+  2. 识别 qB 任务 `hr_tags`（默认 `H&R,HR`，大小写不敏感）；
+  3. 识别按站点配置的 `hr_site_rules`（支持域名、完整 URL 或中文/英文站名，支持 `72` / `72h` / `7d` / `90m` 时长单位与可选分享率及 `or`/`and`/`time` 模式）；多条规则同时命中须全部满足。
+- **确保 H&R 过关再清理（fail-closed）**：
+  - 将「H&R 识别/保护」与「启用 H&R 满期清理」解耦：关闭满期清理开关时，已识别 H&R 任务保持永久保护，绝不落入普通清理；
+  - 严格以 qB 真实累计做种时长 `seeding_time` 叠加安全缓冲 `hr_buffer_hours`（默认 6h）判定满期，绝不拿 `now - completion_on` 兜底；分享率提前达标（`or` 模式）额外要求至少做种满 1 小时确认 Tracker 汇报；
+  - 缺失 `seeding_time`、缺失或异常 `tags`、无法解析有效主机名的 Tracker（如 `http://`）、配置域名规则时拉取完整多 Tracker 列表失败、或规则行格式有误（无法定域的畸形行触发全局拦截）一律保守跳过；
+  - H&R 记录按 `(downloader, hash)` 实例隔离，绝不因 2000 条阈值淘汰活跃记录，仅在对应下载器完成健康全量扫描后才清理 7 天未见的历史残留；删除前二次复核最新 `hr_records`，阻断巡检期间并发 `DownloadAdded` 竞态；
+  - 永久豁免（`exclude_tags` / `exclude_domains`）优先级永远高于 H&R 满期清理，从 v1.0.0 升级时自动保留既有永久豁免并在配置页/详情页/日志给出重叠提示；
+  - 兼容 qB 5.x `stoppedUP`/`stoppedDL` 暂停状态，跳过 `checking*`/`moving`/`error`/`missingFiles` 等不安全状态；修复 `delay_minutes=0` 被回落为 30 的问题。
+- **详情页增强**：新增「H&R 保护监控」表格，异常保护与仍在保护中的任务优先展示，并保留真实总数（超 50 条时标明「共 N 个任务，展示前 50 条」）。
+
+## 验证
+
+- `python -m py_compile __init__.py hr_rules.py views.py` 通过。
+- `cd plugins.v3/qbautoclean && python -m pytest -v`：**34 条用例全绿**（覆盖规则解析、有界/无界畸形规则拦截、多规则组合全量通过、多 Tracker 次级 H&R 与坏 URL 拦截、`tags=None` 缺失保护、`seeding_time`+缓冲精确边界、分享率 `or`/`and` 与汇报保底、MP3 事件/站名捕获与惰性补打标、并发事件删前复核、跨下载器同 hash 隔离、超 2000 条不淘汰、部分下载器扫描不误清、关闭满期清理仍保护、v1.0.0 升级兼容、qB 5.x 状态与监控表真实总数等）。
+- `git diff --check` 通过；Codex 只读审查 12 项（11 P1 + 1 P2）已全部闭环修复。
+
+---
+
 # QBAutoClean v1.0.0 生产验证（2026-10-18）
 
 ## 验证
