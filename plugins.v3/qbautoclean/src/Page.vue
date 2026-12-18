@@ -1,84 +1,87 @@
 <template>
   <div class="qba-page">
-    <div class="qba-shell">
-      <!-- Top Bar -->
-      <header class="qba-topbar">
-        <div class="qba-brand-block">
-          <div class="qba-brand-mark">QB</div>
-          <div>
-            <div class="qba-brand-title">
-              QB 任务管家
-              <span class="qba-ver-pill">v{{ status.version }}</span>
-              <span v-if="status.dry_run" class="qba-badge qba-badge-amber">演练模式</span>
-            </div>
-            <div class="qba-status-line">
-              <span class="qba-dot-live" :class="{ 'is-off': !status.enabled }"></span>
-              <span>
-                {{ status.enabled ? '运行中' : '未启用' }} · 周期 {{ status.cron || '*/15 * * * *' }} ·
-                上次巡检：{{ status.last_run?.time || '暂无' }}
-                <template v-if="status.last_run?.summary">（{{ status.last_run.summary }}）</template>
-              </span>
-            </div>
+    <!-- Fixed Dialog Header -->
+    <header class="qba-topbar">
+      <div class="qba-brand-block">
+        <div class="qba-brand-mark">QB</div>
+        <div>
+          <div class="qba-brand-title">
+            QB 任务管家
+            <span class="qba-ver-pill">v{{ status.version }}</span>
+            <span v-if="status.dry_run" class="qba-badge qba-badge-amber">演练模式</span>
+          </div>
+          <div class="qba-status-line">
+            <span class="qba-dot-live" :class="{ 'is-off': !status.enabled }"></span>
+            <span>
+              {{ status.enabled ? '运行中' : '未启用' }} · {{ status.cron || '*/15 * * * *' }} ·
+              上次巡检：{{ status.last_run?.time || '暂无' }}
+              <template v-if="status.last_run?.summary">（{{ status.last_run.summary }}）</template>
+            </span>
           </div>
         </div>
-        <div class="qba-topbar-actions">
-          <button
-            type="button"
-            class="qba-btn"
-            :disabled="busyAction !== ''"
-            @click="refreshSiteCache"
-          >
-            {{ busyAction === 'refresh' ? '核验中...' : '核验站方 H&R' }}
-          </button>
-          <button
-            type="button"
-            class="qba-btn"
-            :disabled="busyAction !== ''"
-            @click="runDryPreview"
-          >
-            {{ busyAction === 'dry' ? '演练中...' : '模拟演练预览' }}
-          </button>
-          <button
-            type="button"
-            class="qba-btn qba-btn-primary"
-            :disabled="busyAction !== ''"
-            @click="runCleanNow"
-          >
-            {{ busyAction === 'run' ? '清理中...' : '立即执行清理' }}
-          </button>
-        </div>
-      </header>
-
-      <!-- Tabs & Safety Pill -->
-      <div class="qba-tabs-bar">
-        <nav class="qba-segmented" role="tablist">
-          <button
-            type="button"
-            class="qba-seg-btn"
-            :class="{ active: activeTab === 'overview' }"
-            @click="activeTab = 'overview'"
-          >
-            监控总览
-          </button>
-          <button
-            type="button"
-            class="qba-seg-btn"
-            :class="{ active: activeTab === 'hr' }"
-            @click="activeTab = 'hr'"
-          >
-            H&amp;R 与站点规则
-          </button>
-          <button
-            type="button"
-            class="qba-seg-btn"
-            :class="{ active: activeTab === 'cleanup' }"
-            @click="activeTab = 'cleanup'"
-          >
-            基础清理与标签
-          </button>
-        </nav>
-        <div class="qba-safety-pill">安全边界：仅删 qB 任务 · 绝不删本地源文件</div>
       </div>
+      <div class="qba-topbar-actions">
+        <button
+          type="button"
+          class="qba-btn qba-btn-sm"
+          :disabled="busyAction !== ''"
+          @click="refreshSiteCache"
+        >
+          {{ busyAction === 'refresh' ? '核验中...' : '核验站方 H&R' }}
+        </button>
+        <button
+          type="button"
+          class="qba-btn qba-btn-sm"
+          :disabled="busyAction !== ''"
+          @click="runDryPreview"
+        >
+          {{ busyAction === 'dry' ? '演练中...' : '模拟演练' }}
+        </button>
+        <button
+          type="button"
+          class="qba-btn qba-btn-sm qba-btn-primary"
+          :disabled="busyAction !== ''"
+          @click="runCleanNow"
+        >
+          {{ busyAction === 'run' ? '清理中...' : '立即清理' }}
+        </button>
+        <button type="button" class="qba-icon-close" title="关闭" aria-label="关闭" @click="emit('close')">✕</button>
+      </div>
+    </header>
+
+    <!-- Scrollable Main Body -->
+    <div class="qba-body">
+      <div class="qba-shell">
+        <!-- Tabs & Safety Pill -->
+        <div class="qba-tabs-bar">
+          <nav class="qba-segmented" role="tablist">
+            <button
+              type="button"
+              class="qba-seg-btn"
+              :class="{ active: activeTab === 'overview' }"
+              @click="activeTab = 'overview'"
+            >
+              监控总览
+            </button>
+            <button
+              type="button"
+              class="qba-seg-btn"
+              :class="{ active: activeTab === 'hr' }"
+              @click="activeTab = 'hr'"
+            >
+              H&amp;R 与站点规则
+            </button>
+            <button
+              type="button"
+              class="qba-seg-btn"
+              :class="{ active: activeTab === 'cleanup' }"
+              @click="activeTab = 'cleanup'"
+            >
+              基础清理与标签
+            </button>
+          </nav>
+          <div class="qba-safety-pill">安全边界：仅删 qB 任务 · 绝不删本地源文件</div>
+        </div>
 
       <!-- Alerts -->
       <div v-if="errorMsg" class="qba-alert qba-alert-danger">
@@ -250,6 +253,7 @@
           @save="handleConfigSaved"
         />
       </section>
+      </div>
     </div>
 
     <!-- Dry-Run Preview Modal -->
@@ -293,10 +297,10 @@ const props = defineProps({
   api: { type: Object, default: () => ({}) },
   initialConfig: { type: Object, default: () => ({}) },
   config: { type: Object, default: () => ({}) },
-  version: { type: String, default: '1.4.1' },
+  version: { type: String, default: '1.4.2' },
 })
 
-const emit = defineEmits(['save'])
+const emit = defineEmits(['save', 'close', 'switch', 'layout'])
 
 const activeTab = ref('overview')
 const statusFilter = ref('all')
@@ -489,6 +493,7 @@ function handleConfigSaved(persisted) {
 
 let pollTimer = null
 onMounted(async () => {
+  emit('layout', { maxWidth: '68rem' })
   await Promise.all([loadConfig(), loadStatus()])
   pollTimer = window.setInterval(loadStatus, 15000)
 })
@@ -501,7 +506,7 @@ onUnmounted(() => {
 
 <style scoped>
 .qba-page {
-  --qba-bg: transparent;
+  --qba-bg: rgb(var(--v-theme-background, 244, 245, 250));
   --qba-surface: rgb(var(--v-theme-surface, 255, 255, 255));
   --qba-surface-sub: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.04);
   --qba-surface-hover: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.07);
@@ -521,45 +526,64 @@ onUnmounted(() => {
   --qba-danger: rgb(var(--v-theme-error, 220, 38, 38));
   --qba-danger-soft: rgba(var(--v-theme-error, 220, 38, 38), 0.14);
   --qba-seg-bg: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.06);
-  --qba-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
-  background: var(--qba-bg);
+  --qba-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: 86vh;
+  background: var(--qba-surface);
+  border: 1px solid var(--qba-border);
+  border-radius: 14px;
+  overflow: hidden;
   color: var(--qba-ink);
   font-family: inherit;
   line-height: 1.5;
-  padding: 6px 4px 36px;
-  min-height: 100%;
 }
 
 :global(.v-theme--dark) .qba-page {
   --qba-surface-sub: rgba(var(--v-theme-on-surface, 231, 227, 252), 0.05);
   --qba-surface-hover: rgba(var(--v-theme-on-surface, 231, 227, 252), 0.09);
-  --qba-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
+  --qba-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
 }
 
-.qba-shell { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.qba-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--qba-bg);
+  padding: 14px 18px 20px;
+}
+
+.qba-shell { width: 100%; display: flex; flex-direction: column; gap: 12px; }
 
 .qba-topbar {
-  background: var(--qba-surface); border: 1px solid var(--qba-border);
-  border-radius: 12px; padding: 16px 20px; box-shadow: var(--qba-shadow);
-  display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  background: var(--qba-surface); border-bottom: 1px solid var(--qba-border);
+  padding: 12px 18px; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
 }
-.qba-brand-block { display: flex; align-items: center; gap: 13px; }
+.qba-brand-block { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .qba-brand-mark {
-  width: 38px; height: 38px; border-radius: 10px; background: var(--qba-primary); color: var(--qba-on-primary);
-  display: grid; place-items: center; font-weight: 700; font-size: 15px; flex-shrink: 0;
+  width: 34px; height: 34px; border-radius: 9px; background: var(--qba-primary); color: var(--qba-on-primary);
+  display: grid; place-items: center; font-weight: 700; font-size: 13.5px; flex-shrink: 0;
 }
-.qba-brand-title { font-size: 16.5px; font-weight: 650; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.qba-brand-title { font-size: 15px; font-weight: 650; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .qba-ver-pill {
-  font-size: 11px; font-weight: 600; color: var(--qba-ink-2); background: var(--qba-surface-sub);
+  font-size: 10.5px; font-weight: 600; color: var(--qba-ink-2); background: var(--qba-surface-sub);
   border: 1px solid var(--qba-border); padding: 1px 7px; border-radius: 999px;
 }
-.qba-status-line { font-size: 12.5px; color: var(--qba-ink-3); display: flex; align-items: center; gap: 7px; margin-top: 2px; }
+.qba-status-line { font-size: 12px; color: var(--qba-ink-3); display: flex; align-items: center; gap: 6px; margin-top: 1px; }
 .qba-dot-live {
   width: 7px; height: 7px; border-radius: 50%; background: var(--qba-success); flex-shrink: 0;
   box-shadow: 0 0 0 3px var(--qba-success-soft);
 }
 .qba-dot-live.is-off { background: var(--qba-ink-3); box-shadow: none; }
-.qba-topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.qba-topbar-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.qba-icon-close {
+  width: 30px; height: 30px; border-radius: 8px; border: 1px solid transparent;
+  background: transparent; color: var(--qba-ink-2); cursor: pointer; font-size: 14px;
+  display: grid; place-items: center; transition: 0.14s; margin-left: 2px;
+}
+.qba-icon-close:hover { background: var(--qba-surface-hover); color: var(--qba-ink); }
 
 .qba-btn {
   border: 1px solid var(--qba-border-strong); background: var(--qba-surface); color: var(--qba-ink);
@@ -584,33 +608,33 @@ onUnmounted(() => {
   border: 1px solid var(--qba-success); padding: 4px 12px; border-radius: 999px; font-weight: 500;
 }
 
-.qba-panel { display: flex; flex-direction: column; gap: 16px; }
-.qba-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.qba-panel { display: flex; flex-direction: column; gap: 12px; }
+.qba-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .qba-kpi {
   background: var(--qba-surface); border: 1px solid var(--qba-border);
-  border-radius: 12px; padding: 14px 17px; box-shadow: var(--qba-shadow);
+  border-radius: 11px; padding: 11px 14px; box-shadow: var(--qba-shadow);
 }
-.qba-kpi-label { font-size: 12.5px; color: var(--qba-ink-3); font-weight: 500; }
-.qba-kpi-val { font-size: 24px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.qba-kpi-label { font-size: 12px; color: var(--qba-ink-3); font-weight: 500; }
+.qba-kpi-val { font-size: 21px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; line-height: 1.25; }
 .qba-kpi-val.is-warn { color: var(--qba-warn); }
 .qba-kpi-val.is-ok { color: var(--qba-success); }
-.qba-kpi-sub { font-size: 11.5px; color: var(--qba-ink-3); margin-top: 4px; }
+.qba-kpi-sub { font-size: 11.5px; color: var(--qba-ink-3); margin-top: 3px; }
 
 .qba-card {
   background: var(--qba-surface); border: 1px solid var(--qba-border);
-  border-radius: 12px; box-shadow: var(--qba-shadow); overflow: hidden;
+  border-radius: 11px; box-shadow: var(--qba-shadow); overflow: hidden;
 }
 .qba-card-head {
-  padding: 14px 18px; border-bottom: 1px solid var(--qba-border);
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 12px 16px; border-bottom: 1px solid var(--qba-border);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
 }
-.qba-card-title { font-size: 14.5px; font-weight: 650; margin: 0; }
-.qba-card-desc { font-size: 12px; color: var(--qba-ink-3); margin: 2px 0 0; }
+.qba-card-title { font-size: 13.5px; font-weight: 650; margin: 0; }
+.qba-card-desc { font-size: 11.5px; color: var(--qba-ink-3); margin: 2px 0 0; }
 
 .qba-filter-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .qba-pill {
   border: 1px solid var(--qba-border); background: var(--qba-surface); color: var(--qba-ink-2);
-  font: inherit; font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+  font: inherit; font-size: 11.5px; font-weight: 500; padding: 3px 9px; border-radius: 999px; cursor: pointer;
 }
 .qba-pill.active {
   background: var(--qba-primary-soft); border-color: var(--qba-primary-border);
@@ -620,10 +644,10 @@ onUnmounted(() => {
 .qba-table-wrap { width: 100%; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; }
 th {
-  font-size: 12px; font-weight: 600; color: var(--qba-ink-3); background: var(--qba-surface-sub);
-  padding: 9px 16px; border-bottom: 1px solid var(--qba-border); white-space: nowrap;
+  font-size: 11.5px; font-weight: 600; color: var(--qba-ink-3); background: var(--qba-surface-sub);
+  padding: 8px 14px; border-bottom: 1px solid var(--qba-border); white-space: nowrap;
 }
-td { padding: 12px 16px; border-bottom: 1px solid var(--qba-border); font-size: 13px; vertical-align: middle; }
+td { padding: 10px 14px; border-bottom: 1px solid var(--qba-border); font-size: 12.5px; vertical-align: middle; }
 tr:last-child td { border-bottom: 0; }
 tr.qba-clickable { cursor: pointer; }
 tr.qba-clickable:hover { background: var(--qba-surface-sub); }

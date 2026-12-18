@@ -18,41 +18,43 @@
           {{ form.enabled ? '已启用' : '未启用' }}
         </span>
         <button type="button" class="qba-btn qba-btn-ghost qba-btn-sm" @click="emit('switch')">监控页</button>
-        <button type="button" class="qba-btn qba-btn-ghost qba-btn-sm" aria-label="关闭" @click="emit('close')">关闭</button>
+        <button type="button" class="qba-icon-close" title="关闭" aria-label="关闭" @click="emit('close')">✕</button>
       </div>
     </header>
 
-    <!-- Standalone Sub-tabs -->
-    <div v-if="!embedded" class="qba-subtabs-bar">
-      <div class="qba-segmented" role="tablist">
-        <button
-          type="button"
-          class="qba-seg-btn"
-          :class="{ active: localTab === 'hr' }"
-          @click="localTab = 'hr'"
-        >
-          H&amp;R 与站点规则
-        </button>
-        <button
-          type="button"
-          class="qba-seg-btn"
-          :class="{ active: localTab === 'cleanup' }"
-          @click="localTab = 'cleanup'"
-        >
-          基础清理与标签
-        </button>
+    <!-- Scrollable content wrapper when standalone -->
+    <div :class="embedded ? 'qba-embedded-body' : 'qba-standalone-body'">
+      <!-- Standalone Sub-tabs -->
+      <div v-if="!embedded" class="qba-subtabs-bar">
+        <div class="qba-segmented" role="tablist">
+          <button
+            type="button"
+            class="qba-seg-btn"
+            :class="{ active: localTab === 'hr' }"
+            @click="localTab = 'hr'"
+          >
+            H&amp;R 与站点规则
+          </button>
+          <button
+            type="button"
+            class="qba-seg-btn"
+            :class="{ active: localTab === 'cleanup' }"
+            @click="localTab = 'cleanup'"
+          >
+            基础清理与标签
+          </button>
+        </div>
+        <label class="qba-inline-master">
+          <span>启用插件</span>
+          <button
+            type="button"
+            class="qba-toggle"
+            role="switch"
+            :aria-checked="String(form.enabled)"
+            @click="form.enabled = !form.enabled"
+          ></button>
+        </label>
       </div>
-      <label class="qba-inline-master">
-        <span>启用插件</span>
-        <button
-          type="button"
-          class="qba-toggle"
-          role="switch"
-          :aria-checked="String(form.enabled)"
-          @click="form.enabled = !form.enabled"
-        ></button>
-      </label>
-    </div>
 
     <!-- Feedback Banners -->
     <div v-if="errorMsg" class="qba-alert qba-alert-danger">
@@ -171,63 +173,66 @@
             </span>
           </div>
 
-          <div v-if="filteredNexusSites.length" class="qba-site-group">
-            <div class="qba-site-group-head">
-              <span>标准 NexusPHP 站点（推荐勾选）</span>
-              <span class="qba-count-accent">已选 {{ selectedNexusCount }} / {{ nexusSites.length }}</span>
+          <div class="qba-sites-scroll">
+            <div v-if="filteredNexusSites.length" class="qba-site-group">
+              <div class="qba-site-group-head">
+                <span>标准 NexusPHP 站点（推荐勾选）</span>
+                <span class="qba-count-accent">已选 {{ selectedNexusCount }} / {{ nexusSites.length }}</span>
+              </div>
+              <div class="qba-chip-grid">
+                <button
+                  v-for="site in filteredNexusSites"
+                  :key="site.domain"
+                  type="button"
+                  class="qba-site-chip"
+                  :class="{ selected: isDomainSelected(site.domain) }"
+                  :title="site.domain"
+                  @click="toggleDomain(site.domain)"
+                >
+                  <span class="qba-chip-check">{{ isDomainSelected(site.domain) ? '✓' : '+' }}</span>
+                  <span>{{ site.name }}</span>
+                  <span class="qba-chip-dom">{{ site.domain }}</span>
+                </button>
+              </div>
             </div>
-            <div class="qba-chip-grid">
-              <button
-                v-for="site in filteredNexusSites"
-                :key="site.domain"
-                type="button"
-                class="qba-site-chip"
-                :class="{ selected: isDomainSelected(site.domain) }"
-                @click="toggleDomain(site.domain)"
-              >
-                <span class="qba-chip-check">{{ isDomainSelected(site.domain) ? '✓' : '+' }}</span>
-                <span>{{ site.name }}</span>
-                <span class="qba-chip-dom">{{ site.domain }}</span>
-              </button>
-            </div>
-          </div>
 
-          <div v-if="filteredOtherSites.length" class="qba-site-group">
-            <div class="qba-site-group-head">
-              <span>非 NexusPHP / 公开站（建议不勾选详情页核验；有 H&amp;R 者请放下方兜底规则）</span>
+            <div v-if="filteredOtherSites.length" class="qba-site-group">
+              <div class="qba-site-group-head">
+                <span>非 NexusPHP / 公开站（建议不勾选详情页核验；有 H&amp;R 者请放下方兜底规则）</span>
+              </div>
+              <div class="qba-chip-grid">
+                <button
+                  v-for="site in filteredOtherSites"
+                  :key="site.domain"
+                  type="button"
+                  class="qba-site-chip"
+                  :class="{ selected: isDomainSelected(site.domain) }"
+                  :title="site.domain"
+                  @click="toggleDomain(site.domain)"
+                >
+                  <span class="qba-chip-check">{{ isDomainSelected(site.domain) ? '✓' : '+' }}</span>
+                  <span>{{ site.name }}</span>
+                  <span class="qba-chip-arch">{{ site.arch }}</span>
+                </button>
+              </div>
             </div>
-            <div class="qba-chip-grid">
-              <button
-                v-for="site in filteredOtherSites"
-                :key="site.domain"
-                type="button"
-                class="qba-site-chip"
-                :class="{ selected: isDomainSelected(site.domain) }"
-                @click="toggleDomain(site.domain)"
-              >
-                <span class="qba-chip-check">{{ isDomainSelected(site.domain) ? '✓' : '+' }}</span>
-                <span>{{ site.name }}</span>
-                <span class="qba-chip-arch">{{ site.arch }}</span>
-                <span class="qba-chip-dom">{{ site.domain }}</span>
-              </button>
-            </div>
-          </div>
 
-          <div v-if="orphanDomains.length" class="qba-site-group">
-            <div class="qba-site-group-head">
-              <span>已手动配置的额外域名（点击可移除）</span>
-            </div>
-            <div class="qba-chip-grid">
-              <button
-                v-for="dom in orphanDomains"
-                :key="dom"
-                type="button"
-                class="qba-site-chip selected"
-                @click="toggleDomain(dom)"
-              >
-                <span>✓ {{ dom }}</span>
-                <span class="qba-chip-dom">×</span>
-              </button>
+            <div v-if="orphanDomains.length" class="qba-site-group">
+              <div class="qba-site-group-head">
+                <span>已手动配置的额外域名（点击可移除）</span>
+              </div>
+              <div class="qba-chip-grid">
+                <button
+                  v-for="dom in orphanDomains"
+                  :key="dom"
+                  type="button"
+                  class="qba-site-chip selected"
+                  @click="toggleDomain(dom)"
+                >
+                  <span>✓ {{ dom }}</span>
+                  <span class="qba-chip-dom">×</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -512,7 +517,9 @@
       </section>
     </div>
 
-    <!-- Save Bar: Sticky when embedded & dirty, always visible footer when standalone -->
+    </div>
+
+    <!-- Save Bar: Sticky when embedded & dirty, fixed footer when standalone -->
     <footer v-if="!embedded" class="qba-standalone-foot">
       <button type="button" class="qba-btn qba-btn-ghost" :disabled="!isDirty || saving" @click="resetForm">放弃更改</button>
       <div class="qba-btn-group">
@@ -556,7 +563,7 @@ const props = defineProps({
   downloaders: { type: Array, default: () => [] },
 })
 
-const emit = defineEmits(['save', 'close', 'switch'])
+const emit = defineEmits(['save', 'close', 'switch', 'layout'])
 
 const localTab = ref('hr')
 const siteKeyword = ref('')
@@ -727,6 +734,9 @@ watch(
 )
 
 onMounted(async () => {
+  if (!props.embedded) {
+    emit('layout', { maxWidth: '58rem' })
+  }
   applySource(props.initialConfig)
   await nextTick()
   savedSnapshot.value = serializeSnapshot(form)
@@ -779,22 +789,40 @@ onMounted(async () => {
 }
 
 .qba-root:not(.qba-root--embedded) {
-  background: rgb(var(--v-theme-background, 244, 245, 250));
-  padding: 20px;
-  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: 86vh;
+  background: var(--qba-surface);
+  border: 1px solid var(--qba-border);
+  border-radius: 14px;
+  overflow: hidden;
 }
 
 .qba-standalone-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
-  padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--qba-border);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 13px 18px; border-bottom: 1px solid var(--qba-border);
+  background: var(--qba-surface); flex-shrink: 0;
 }
-.qba-standalone-title { display: flex; align-items: center; gap: 12px; }
+.qba-standalone-body {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 14px 18px 18px;
+  background: rgb(var(--v-theme-background, 244, 245, 250));
+}
+.qba-embedded-body { display: block; }
+.qba-icon-close {
+  width: 30px; height: 30px; border-radius: 8px; border: 1px solid transparent;
+  background: transparent; color: var(--qba-ink-2); cursor: pointer; font-size: 14px;
+  display: grid; place-items: center; transition: 0.14s;
+}
+.qba-icon-close:hover { background: var(--qba-surface-hover); color: var(--qba-ink); }
+.qba-standalone-title { display: flex; align-items: center; gap: 10px; }
 .qba-mark {
-  width: 36px; height: 36px; border-radius: 9px; background: var(--qba-primary); color: var(--qba-on-primary);
-  display: grid; place-items: center; font-weight: 700; font-size: 14px; flex-shrink: 0;
+  width: 32px; height: 32px; border-radius: 8px; background: var(--qba-primary); color: var(--qba-on-primary);
+  display: grid; place-items: center; font-weight: 700; font-size: 13px; flex-shrink: 0;
 }
-.qba-head-row { display: flex; align-items: center; gap: 8px; font-size: 16px; }
-.qba-head-sub { font-size: 12px; color: var(--qba-ink-3); margin-top: 2px; }
+.qba-head-row { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+.qba-head-sub { font-size: 11.5px; color: var(--qba-ink-3); margin-top: 1px; }
 .qba-head-actions { display: flex; align-items: center; gap: 8px; }
 .qba-pill-muted {
   font-size: 11px; font-weight: 600; color: var(--qba-ink-2);
@@ -822,29 +850,29 @@ onMounted(async () => {
 }
 .qba-seg-btn.active { background: var(--qba-surface); color: var(--qba-ink); font-weight: 600; box-shadow: var(--qba-shadow); }
 
-.qba-stack { display: flex; flex-direction: column; gap: 16px; }
+.qba-stack { display: flex; flex-direction: column; gap: 12px; }
 
 .qba-card {
   background: var(--qba-surface); border: 1px solid var(--qba-border);
-  border-radius: 12px; box-shadow: var(--qba-shadow); overflow: hidden;
+  border-radius: 11px; box-shadow: var(--qba-shadow); overflow: hidden;
 }
 .qba-card-head {
-  padding: 15px 20px; border-bottom: 1px solid var(--qba-border);
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 12px 16px; border-bottom: 1px solid var(--qba-border);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
 }
-.qba-card-title { font-size: 14.5px; font-weight: 650; margin: 0; color: var(--qba-ink); }
-.qba-card-desc { font-size: 12.5px; color: var(--qba-ink-3); margin: 3px 0 0; }
-.qba-card-body { padding: 18px 20px; }
+.qba-card-title { font-size: 13.5px; font-weight: 650; margin: 0; color: var(--qba-ink); }
+.qba-card-desc { font-size: 12px; color: var(--qba-ink-3); margin: 2px 0 0; }
+.qba-card-body { padding: 14px 16px; }
 
 .qba-switch-list { display: flex; flex-direction: column; }
 .qba-switch-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
-  padding: 12px 0; border-bottom: 1px solid var(--qba-border);
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 9px 0; border-bottom: 1px solid var(--qba-border);
 }
 .qba-switch-item:first-child { padding-top: 0; }
 .qba-switch-item:last-child { border-bottom: 0; padding-bottom: 0; }
-.qba-switch-title { font-size: 13.5px; font-weight: 600; }
-.qba-switch-desc { font-size: 12.5px; color: var(--qba-ink-3); margin-top: 2px; }
+.qba-switch-title { font-size: 13px; font-weight: 600; }
+.qba-switch-desc { font-size: 12px; color: var(--qba-ink-3); margin-top: 1px; }
 .qba-switch-desc code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   background: var(--qba-surface-sub); padding: 1px 5px; border-radius: 4px; font-size: 12px;
@@ -871,35 +899,40 @@ onMounted(async () => {
 .qba-custom-add { display: flex; align-items: center; gap: 6px; }
 .qba-custom-add .qba-input { width: 200px; }
 
-.qba-site-group { margin-top: 14px; }
+.qba-sites-scroll {
+  max-height: 204px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.qba-site-group { margin-top: 11px; }
 .qba-site-group:first-of-type { margin-top: 0; }
 .qba-site-group-head {
-  font-size: 12px; font-weight: 600; color: var(--qba-ink-3);
-  margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between;
+  font-size: 11.5px; font-weight: 600; color: var(--qba-ink-3);
+  margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between;
 }
 .qba-count-accent { color: var(--qba-primary); }
 
-.qba-chip-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.qba-chip-grid { display: flex; flex-wrap: wrap; gap: 6px; }
 .qba-site-chip {
   border: 1px solid var(--qba-border-strong); background: var(--qba-surface); color: var(--qba-ink-2);
-  font: inherit; font-size: 12.5px; font-weight: 500;
-  padding: 5px 11px; border-radius: 8px; cursor: pointer;
-  display: inline-flex; align-items: center; gap: 6px; transition: 0.12s;
+  font: inherit; font-size: 12px; font-weight: 500;
+  padding: 4px 9px; border-radius: 7px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 5px; transition: 0.12s;
 }
 .qba-site-chip:hover { border-color: var(--qba-primary); color: var(--qba-ink); }
 .qba-site-chip.selected {
   background: var(--qba-primary-soft); border-color: var(--qba-primary-border);
   color: var(--qba-primary); font-weight: 600;
 }
-.qba-chip-dom { font-size: 11px; color: var(--qba-ink-3); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.qba-chip-dom { font-size: 10.5px; color: var(--qba-ink-3); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .qba-chip-arch {
-  font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
+  font-size: 10px; padding: 1px 5px; border-radius: 999px;
   background: var(--qba-surface-sub); color: var(--qba-ink-3);
 }
 
 .qba-rule-row {
-  display: grid; grid-template-columns: 1.6fr 96px 86px 96px 112px 38px;
-  gap: 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--qba-border);
+  display: grid; grid-template-columns: minmax(150px, 1.8fr) 82px 76px 84px 104px 34px;
+  gap: 7px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--qba-border);
 }
 .qba-rule-row:last-child { border-bottom: 0; }
 .qba-rule-head { font-size: 11.5px; font-weight: 600; color: var(--qba-ink-3); padding-top: 0; }
@@ -971,7 +1004,8 @@ onMounted(async () => {
 .qba-mono-sm { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; margin-top: 3px; }
 
 .qba-standalone-foot {
-  margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--qba-border);
+  padding: 11px 18px; border-top: 1px solid var(--qba-border);
+  background: var(--qba-surface); flex-shrink: 0;
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
 }
 
