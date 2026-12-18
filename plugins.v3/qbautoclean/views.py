@@ -30,6 +30,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "site_tag_enabled": False,
     "site_tag_prefix": "",
     "clean_unused_tags": False,
+    # 单种详情页 H&R 精准核验与满期前站方 H&R 状态核验（复用 MP3 站点 Cookie）
+    "hr_detail_verify_enabled": False,
+    "hr_detail_verify_domains": "",
+    "hr_site_verify_before_clean": False,
 }
 
 
@@ -124,6 +128,47 @@ def build_form(
                         {
                             'component': 'VSwitch',
                             'props': {'model': 'clean_unused_tags', 'label': '清理孤儿空标签'}
+                        }
+                    ]
+                },
+            ]
+        },
+        {
+            'component': 'VRow',
+            'content': [
+                {
+                    'component': 'VCol',
+                    'props': {'cols': 12, 'md': 3},
+                    'content': [
+                        {
+                            'component': 'VSwitch',
+                            'props': {'model': 'hr_detail_verify_enabled', 'label': '下载时核验详情页 H&R'}
+                        }
+                    ]
+                },
+                {
+                    'component': 'VCol',
+                    'props': {'cols': 12, 'md': 3},
+                    'content': [
+                        {
+                            'component': 'VSwitch',
+                            'props': {'model': 'hr_site_verify_before_clean', 'label': '满期前核验站方 H&R'}
+                        }
+                    ]
+                },
+                {
+                    'component': 'VCol',
+                    'props': {'cols': 12, 'md': 6},
+                    'content': [
+                        {
+                            'component': 'VTextField',
+                            'props': {
+                                'model': 'hr_detail_verify_domains',
+                                'label': '详情页 H&R 核验站点（逗号分隔，留空=全部站点）',
+                                'placeholder': '留空=全部站点，或填如 tracker.example.com,tracker.example.org',
+                                'hint': '仅在下载入库时查 1 次种子详情页，识别 H3/H5 与单种天数；核验失败一律保守保护',
+                                'persistent-hint': True,
+                            }
                         }
                     ]
                 },
@@ -435,9 +480,9 @@ def build_form(
                                 'text': (
                                     '删除仅移除任务本身、保留全部数据文件（媒体库硬链接不受影响）。'
                                     'H&R 识别与保护始终开启；关闭「启用 H&R 满期清理」时已识别的 H&R 任务会保持保护而不自动删除。'
-                                    '开启「自动打站点标签」与「清理孤儿空标签」可替代下载任务分类与标签插件的站点打标与空标签清理功能，'
-                                    '空标签清理会自动跳过 H&R、保留、MOVIEPILOT 等内置及已配置的豁免/HR 标签。'
-                                    '本插件静默运行，仅记录日志与详情页摘要。'
+                                    '开启「下载时核验详情页 H&R」可在入库时复用 MP3 站点 Cookie 精确识别 H3/H5 与单种天数（失败一律保守保护）；'
+                                    '开启「满期前核验站方 H&R」会在本地做种满期后、删除前再查站方 myhr.php/hnr.php 确认过关再清理。'
+                                    '开启「自动打站点标签」与「清理孤儿空标签」可替代下载任务分类与标签插件。本插件静默运行。'
                                 )
                             }
                         }

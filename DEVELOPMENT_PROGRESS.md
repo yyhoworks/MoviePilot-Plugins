@@ -1,5 +1,26 @@
 ---
 
+# QB 任务管家（QBAutoClean）v1.3.0 单种详情页 H&R 精准核验与满期站方核验（2026-12-18）
+
+## 背景
+
+实测发现，部分 NexusPHP 站点的列表页使用自定义 `circle-text` 标记 `h3`/`h5`，MoviePilot 内置索引器未正确传出 `hit_and_run=True`，导致仅靠整站规则时连同站非 H&R 种子也会被一刀切拦截；同时需要在 H&R 满期清理前也能按同样方式核对站方实际完成状态，确认已达标后再执行清理。
+
+## 本轮更新
+
+- **新增 `site_verify.py`（零第三方依赖 stdlib HTML 解析 + fail-closed 安全边界）**：
+  - **单种详情页 H&R 精准核验（`hr_detail_verify_enabled` / `hr_detail_verify_domains`）**：仅在 `DownloadAdded` 时对命中站点（留空或 `*` 表示全部带 `page_url` 站点）请求 1 次 `details.php?id=...`（复用 MP3 `SiteOper` / `TorrentInfo` Cookie、UA 与代理；严格限定可信站点域名/协议/端口并禁用自动重定向，手写最多 3 跳同站校验防 SSRF 与跨站泄漏 Cookie）。仅扫描 H1 标题区与「基本信息/下载/H&R/副标题/标签」元数据行（排除顶部导航栏 `H&R:` 与简介 NFO），精确识别 `H&R: 5day` / `3day`、`circle-text` 徽标、标准 NexusPHP `img.hitandrun` 与 `H&R` 独立行，提取单种精确做种天数；所有核验路径在 HTTP 请求前均先写 `detail_verifying=True` 锁并用 `try/finally` 防异常遗留永久锁，且脱敏落盘（不持久化用户 ID 或 `passkey` 等敏感参数）。
+  - **满期清理前站方 H&R 状态核验（`hr_site_verify_before_clean`）**：仅在本地真实 `seeding_time` 已满足单种精确时长（或站点/默认规则）+安全缓冲后触发，带线程锁与凭据指纹隔离的 30 分钟站级缓存（`init_plugin` 重载时自动清空）；自动适配标准 NexusPHP `myhr.php?hrtype=1/2`（有界分页遍历考核中列表，超页或正面未命中已达标均拦截）与活跃列表型 `hnr.php`（严格要求明确空状态文案或完整解析无未解析数据行且无后续分页）。
+- **规则与 UI 更新**：`hr_rules.py` 支持单种 `required_seed_hours` 精确考核规则（可与站点规则叠加且全量通过）；`views.py` 新增 3 个配置项（默认关闭确保兼容）。
+
+## 验证
+
+- `python -m py_compile __init__.py hr_rules.py site_verify.py views.py` 通过。
+- `cd plugins.v3/qbautoclean && python -m pytest -v`：**60 条用例全绿**（原 46 条 + 新增 14 条，覆盖详情页 H&R/非 H&R 解析、导航栏与 NFO 防误判、登录页/CF 盾/SSRF/跨站 302 防泄漏、`myhr.php` 分页截断与 `hnr.php` 严格校验、凭据隔离缓存、并发锁异常恢复、URL 脱敏与端到端全链路）。
+- Codex 只读审查全部 10 项（2 P0 + 6 P1 + 2 P2）已全部闭环修复并补齐回归测试。
+
+---
+
 # QB 任务管家（QBAutoClean）v1.2.0 轻量融合站点标签与孤儿空标签清理（2026-12-17）
 
 ## 背景

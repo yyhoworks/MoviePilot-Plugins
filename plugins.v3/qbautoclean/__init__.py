@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -58,7 +59,14 @@ from .hr_rules import (
     parse_hr_rules,
     parse_non_negative_float,
     parse_non_negative_int,
+    should_verify_detail_page,
     split_csv_tokens,
+)
+from .site_verify import (
+    DEFAULT_HTTP_TIMEOUT_SECONDS,
+    SiteHRVerifier,
+    extract_torrent_id_from_url,
+    sanitize_detail_page_url,
 )
 from .views import build_form, build_page
 
@@ -113,7 +121,7 @@ class QBAutoClean(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/yyhoworks/MoviePilot-Plugins/main/icons/qbautoclean.png"
     # 插件版本
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     # 插件作者
     plugin_author = "Felix Yang"
     # 作者主页
@@ -141,10 +149,14 @@ class QBAutoClean(_PluginBase):
     _site_tag_enabled = False
     _site_tag_prefix = ""
     _clean_unused_tags = False
+    _hr_detail_verify_enabled = False
+    _hr_detail_verify_domains: Tuple[str, ...] = ()
+    _hr_site_verify_before_clean = False
     _config_warnings: List[str] = []
     _records_lock: Optional[threading.Lock] = None
     _tag_ops_lock: Optional[threading.Lock] = None
     _recent_tag_timestamps: Optional[Dict[str, float]] = None
+    _site_verifier: Optional[SiteHRVerifier] = None
 
     # 近期通过本插件写入 qB 的标签在 10 分钟内绝不被孤儿空标签清理误删
     _RECENT_TAG_PROTECT_SECONDS = 600.0
@@ -205,10 +217,80 @@ class QBAutoClean(_PluginBase):
             logger.warning(f"QB 自动清理：初始化 SitesHelper 失败，站名反查不可用：{err}")
             return SiteNameResolver(None, init_failed=True)
 
+    @staticmethod
+    def _load_mp_site_creds(site_domain: str, site_name: str) -> Optional[Dict[str, Any]]:
+        """从 MoviePilot SiteOper 读取站点 Cookie/UA/代理（凭据仅留内存，绝不落盘或打印）。"""
+        try:
+            from app.db.oper.site import SiteOper
+        except Exception:
+            return None
+        try:
+            oper = SiteOper()
+            site = None
+            if site_domain:
+                site = oper.get_by_domain(site_domain)
+                if not site and "." in site_domain:
+                    parts = site_domain.split(".")
+                    if len(parts) > 2:
+                        site = oper.get_by_domain(".".join(parts[-2:]))
+            if not site and site_name:
+                site = oper.get_by_name(site_name)
+            if not site:
+                return None
+            return {
+                "url": str(getattr(site, "url", "") or "").strip(),
+                "cookie": str(getattr(site, "cookie", "") or "").strip(),
+                "ua": str(getattr(site, "ua", "") or "").strip(),
+                "proxy": bool(getattr(site, "proxy", False)),
+            }
+        except Exception as err:
+            logger.debug(f"QB 自动清理：读取站点 [{site_name or site_domain}] 配置失败：{err}")
+            return None
+
+    @staticmethod
+    def _http_get_site_page(url: str, creds: Dict[str, Any]) -> Tuple[int, str, str]:
+        """复用 MoviePilot RequestUtils 与系统代理执行只读 GET 请求（禁自动重定向防跨站泄漏 Cookie）。"""
+        from app.sdk.config import settings
+        from app.sdk.network import RequestUtils
+
+        proxies = getattr(settings, "PROXY", None) if creds.get("proxy") else None
+        req = RequestUtils(
+            ua=creds.get("ua") or None,
+            cookies=creds.get("cookie") or None,
+            proxies=proxies,
+            timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+        )
+        resp = req.get_res(url, allow_redirects=False)
+        if resp is None:
+            raise RuntimeError("站点无响应或连接超时")
+        status_code = int(getattr(resp, "status_code", 0) or 0)
+        if status_code in (301, 302, 303, 307, 308):
+            headers = getattr(resp, "headers", None) or {}
+            location = str(headers.get("Location") or headers.get("location") or "").strip()
+            return status_code, location, str(getattr(resp, "text", "") or "")
+        final_url = str(getattr(resp, "url", "") or url)
+        return status_code, final_url, str(getattr(resp, "text", "") or "")
+
+    def _get_site_verifier(self) -> SiteHRVerifier:
+        """获取实例级站点 H&R 核验器（保留跨轮 30 分钟站级状态页缓存）。"""
+        verifier = self.__dict__.get("_site_verifier")
+        if verifier is None:
+            verifier = SiteHRVerifier(
+                site_loader=self._load_mp_site_creds,
+                http_get=self._http_get_site_page,
+            )
+            self._site_verifier = verifier
+        return verifier
+
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """读取配置并初始化插件运行状态。"""
         self.stop_service()
         self._get_records_lock()
+        # 配置重载时清理旧的站方状态页缓存，避免沿用旧站点配置/凭据快照
+        old_verifier = self.__dict__.get("_site_verifier")
+        if old_verifier is not None and hasattr(old_verifier, "clear_cache"):
+            old_verifier.clear_cache()
+        self._site_verifier = None
         config = config or {}
 
         self._enabled = normalize_bool(config.get("enabled"), default=False)
@@ -243,6 +325,11 @@ class QBAutoClean(_PluginBase):
         self._site_tag_enabled = normalize_bool(config.get("site_tag_enabled"), default=False)
         self._site_tag_prefix = str(config.get("site_tag_prefix") or "").strip()
         self._clean_unused_tags = normalize_bool(config.get("clean_unused_tags"), default=False)
+
+        # 单种详情页 H&R 精准核验与满期前站方 H&R 状态核验
+        self._hr_detail_verify_enabled = normalize_bool(config.get("hr_detail_verify_enabled"), default=False)
+        self._hr_detail_verify_domains = tuple(split_csv_tokens(config.get("hr_detail_verify_domains")))
+        self._hr_site_verify_before_clean = normalize_bool(config.get("hr_site_verify_before_clean"), default=False)
 
         # H&R 配置（老版本升级缺少新键时默认启用保护，且尊重已有永久豁免不产生意外删除）
         hr_enabled = normalize_bool(config.get("hr_enabled"), default=True)
@@ -304,6 +391,7 @@ class QBAutoClean(_PluginBase):
                 f"下载器{self._downloaders or '全部qBittorrent'} 演练模式[{self._dry_run}] "
                 f"H&R满期清理[{self._hr_config.enabled} 默认{self._hr_config.default_seed_hours:g}h+"
                 f"{self._hr_config.buffer_hours:g}h 站点规则{len(self._hr_config.site_rules)}条] "
+                f"详情页核验[{self._hr_detail_verify_enabled}] 删前站方核验[{self._hr_site_verify_before_clean}] "
                 f"站点标签[{self._site_tag_enabled}] 空标签清理[{self._clean_unused_tags}]"
             )
             for warn in self._config_warnings:
@@ -395,12 +483,42 @@ class QBAutoClean(_PluginBase):
         )
         torrent_hash = meta["hash"]
         downloader = meta["downloader"]
+        page_url = meta["page_url"]
+        safe_page_url = sanitize_detail_page_url(page_url)
+        torrent_id = extract_torrent_id_from_url(page_url)
 
         tags_to_add: List[str] = []
         rec_key = _make_record_key(downloader, torrent_hash)
         was_hr_tagged = False
 
-        # 1. 若命中 H&R，先落盘保护，避免后续 RPC 阻塞期间并发巡检把任务当普通任务误删
+        # 判断是否需要触发单种详情页 H&R 核验（入库仅查 1 次）
+        domain_matches_detail_verify = bool(
+            self._hr_detail_verify_enabled
+            and should_verify_detail_page(meta["site_domain"], meta["site_name"], self._hr_detail_verify_domains)
+        )
+        has_explicit_detail_domains = bool(
+            self._hr_detail_verify_domains and not any(d == "*" for d in self._hr_detail_verify_domains)
+        )
+        need_detail_verify = bool(domain_matches_detail_verify and page_url)
+
+        # 显式指定了该站需要详情页核验，但事件缺失 page_url → fail-closed 保守保护
+        if domain_matches_detail_verify and not page_url and has_explicit_detail_domains and hr_info is None:
+            hr_info = {
+                "hash": torrent_hash,
+                "site_name": meta["site_name"],
+                "site_domain": meta["site_domain"],
+                "page_url": "",
+                "name": meta["name"],
+                "downloader": downloader,
+                "source": "详情页核验缺失链接(保守保护)",
+            }
+            logger.warning(
+                f"QB 自动清理：任务 [{meta['name'] or torrent_hash}] 命中详情页核验站点但缺少 page_url，保守按 H&R 保护"
+            )
+
+        # 1. 在任何可能阻塞的网络请求前先写入保护记录（含所有 need_detail_verify 路径的 detail_verifying=True 锁）
+        verify_token = uuid.uuid4().hex if need_detail_verify else ""
+        created_placeholder = False
         if hr_info is not None:
             now = time.time()
             with self._get_records_lock():
@@ -412,22 +530,234 @@ class QBAutoClean(_PluginBase):
                     else now
                 )
                 was_hr_tagged = bool(existing.get("tagged")) if isinstance(existing, dict) else False
-                records[rec_key] = {
+                rec_entry: Dict[str, Any] = {
                     "hash": torrent_hash,
                     "name": hr_info["name"] or (existing.get("name", "") if isinstance(existing, dict) else ""),
                     "site_name": hr_info["site_name"] or (existing.get("site_name", "") if isinstance(existing, dict) else ""),
                     "site_domain": hr_info["site_domain"] or (existing.get("site_domain", "") if isinstance(existing, dict) else ""),
                     "downloader": downloader or (existing.get("downloader", "") if isinstance(existing, dict) else ""),
+                    "page_url": safe_page_url or (sanitize_detail_page_url(str(existing.get("page_url", ""))) if isinstance(existing, dict) else ""),
+                    "torrent_id": torrent_id or (existing.get("torrent_id", "") if isinstance(existing, dict) else ""),
                     "source": hr_info["source"],
                     "detected_at": detected_at,
                     "last_seen_at": now,
                     "tagged": was_hr_tagged,
+                    "detail_verifying": bool(need_detail_verify),
                 }
+                if need_detail_verify:
+                    rec_entry["verify_token"] = verify_token
+                    rec_entry["verify_started_at"] = now
+                if isinstance(existing, dict):
+                    for carry_key in ("required_seed_hours", "hr_page_mode", "detail_verified"):
+                        if existing.get(carry_key) is not None and carry_key not in rec_entry:
+                            rec_entry[carry_key] = existing[carry_key]
+                records[rec_key] = rec_entry
                 self._warn_if_records_large(records)
                 self.save_data("hr_records", records)
+        elif need_detail_verify:
+            now = time.time()
+            with self._get_records_lock():
+                records = self._load_hr_records_unlocked()
+                existing = records.get(rec_key)
+                if isinstance(existing, dict):
+                    existing["detail_verifying"] = True
+                    existing["verify_token"] = verify_token
+                    existing["verify_started_at"] = now
+                    existing["last_seen_at"] = now
+                    if safe_page_url and not existing.get("page_url"):
+                        existing["page_url"] = safe_page_url
+                    if torrent_id and not existing.get("torrent_id"):
+                        existing["torrent_id"] = torrent_id
+                    records[rec_key] = existing
+                else:
+                    created_placeholder = True
+                    records[rec_key] = {
+                        "hash": torrent_hash,
+                        "name": meta["name"],
+                        "site_name": meta["site_name"],
+                        "site_domain": meta["site_domain"],
+                        "downloader": downloader,
+                        "page_url": safe_page_url,
+                        "torrent_id": torrent_id,
+                        "source": "详情页核验中",
+                        "detected_at": now,
+                        "last_seen_at": now,
+                        "tagged": False,
+                        "detail_verifying": True,
+                        "verify_token": verify_token,
+                        "verify_started_at": now,
+                    }
+                self.save_data("hr_records", records)
 
-            if not was_hr_tagged and self._hr_config.auto_tag and self._hr_config.tags:
-                tags_to_add.append(self._hr_config.primary_tag)
+        # 1.5 按需执行单种详情页 H&R 核验（在锁外请求 HTTP，try/except/finally 保证不遗留永久锁）
+        if need_detail_verify:
+            finalized = False
+            try:
+                try:
+                    detail_res = self._get_site_verifier().verify_detail_page(
+                        page_url=page_url,
+                        site_domain=meta["site_domain"],
+                        site_name=meta["site_name"],
+                        cookie=meta["site_cookie"],
+                        ua=meta["site_ua"],
+                        use_proxy=meta["site_proxy"],
+                    )
+                except Exception as err:
+                    detail_res = None
+                    unexpected_err = f"详情页核验发生未预期异常：{err}"
+                else:
+                    unexpected_err = ""
+
+                now_after = time.time()
+                if detail_res is not None and detail_res.status == "non_hr" and hr_info is None:
+                    # 详情页确认有效且不含 H&R 标记 → 仅撤回本次新建的临时占位记录；已有记录仅解锁
+                    with self._get_records_lock():
+                        records = self._load_hr_records_unlocked()
+                        cur = records.get(rec_key)
+                        if isinstance(cur, dict) and cur.get("verify_token") == verify_token:
+                            if created_placeholder and cur.get("source") == "详情页核验中":
+                                records.pop(rec_key, None)
+                            else:
+                                cur["detail_verifying"] = False
+                                cur.pop("verify_token", None)
+                                cur.pop("verify_started_at", None)
+                                if detail_res.hr_page_mode:
+                                    cur["hr_page_mode"] = detail_res.hr_page_mode
+                                records[rec_key] = cur
+                            self.save_data("hr_records", records)
+                    finalized = True
+                    logger.info(
+                        f"QB 自动清理：详情页核验确认非 H&R [{meta['name'] or torrent_hash}] "
+                        f"站点[{meta['site_name'] or meta['site_domain'] or '未知'}]"
+                    )
+                elif detail_res is not None and detail_res.status == "hr":
+                    marker_src = f"详情页核验({detail_res.marker or 'H&R'})"
+                    if hr_info is None:
+                        hr_info = {
+                            "hash": torrent_hash,
+                            "site_name": meta["site_name"],
+                            "site_domain": meta["site_domain"],
+                            "page_url": safe_page_url,
+                            "name": meta["name"],
+                            "downloader": downloader,
+                            "source": marker_src,
+                        }
+                    elif marker_src not in hr_info["source"]:
+                        hr_info["source"] = f"{hr_info['source']}+{marker_src}"
+                    with self._get_records_lock():
+                        records = self._load_hr_records_unlocked()
+                        existing = records.get(rec_key) if isinstance(records.get(rec_key), dict) else {}
+                        detected_at = float(existing.get("detected_at") or now_after)
+                        was_hr_tagged = bool(existing.get("tagged"))
+                        rec_payload: Dict[str, Any] = {
+                            "hash": torrent_hash,
+                            "name": hr_info["name"] or existing.get("name", ""),
+                            "site_name": hr_info["site_name"] or existing.get("site_name", ""),
+                            "site_domain": hr_info["site_domain"] or existing.get("site_domain", ""),
+                            "downloader": downloader or existing.get("downloader", ""),
+                            "page_url": safe_page_url or sanitize_detail_page_url(str(existing.get("page_url", ""))),
+                            "torrent_id": torrent_id or existing.get("torrent_id", ""),
+                            "source": hr_info["source"],
+                            "detected_at": detected_at,
+                            "last_seen_at": now_after,
+                            "tagged": was_hr_tagged,
+                            "detail_verifying": False,
+                            "detail_verified": "hr",
+                        }
+                        if detail_res.seed_hours is not None and detail_res.seed_hours > 0:
+                            rec_payload["required_seed_hours"] = detail_res.seed_hours
+                        elif existing.get("required_seed_hours") is not None:
+                            rec_payload["required_seed_hours"] = existing["required_seed_hours"]
+                        if detail_res.hr_page_mode:
+                            rec_payload["hr_page_mode"] = detail_res.hr_page_mode
+                        elif existing.get("hr_page_mode"):
+                            rec_payload["hr_page_mode"] = existing["hr_page_mode"]
+                        records[rec_key] = rec_payload
+                        self._warn_if_records_large(records)
+                        self.save_data("hr_records", records)
+                    finalized = True
+                elif detail_res is not None and detail_res.status == "non_hr" and hr_info is not None:
+                    # 已有 MP3/站点规则判定为 H&R，绝不解除已有 H&R 保护，仅解锁并补充 hr_page_mode
+                    with self._get_records_lock():
+                        records = self._load_hr_records_unlocked()
+                        cur = records.get(rec_key)
+                        if isinstance(cur, dict):
+                            if cur.get("verify_token") == verify_token:
+                                cur["detail_verifying"] = False
+                                cur.pop("verify_token", None)
+                                cur.pop("verify_started_at", None)
+                            if detail_res.hr_page_mode:
+                                cur["hr_page_mode"] = detail_res.hr_page_mode
+                            cur["last_seen_at"] = now_after
+                            records[rec_key] = cur
+                            self.save_data("hr_records", records)
+                    finalized = True
+                else:
+                    # detail_res.status == "error" 或未预期异常 → fail-closed 保守按 H&R 保护
+                    err_reason = unexpected_err or (detail_res.reason if detail_res is not None else "详情页核验失败")
+                    err_src = "详情页核验失败(保守保护)"
+                    if hr_info is None:
+                        hr_info = {
+                            "hash": torrent_hash,
+                            "site_name": meta["site_name"],
+                            "site_domain": meta["site_domain"],
+                            "page_url": safe_page_url,
+                            "name": meta["name"],
+                            "downloader": downloader,
+                            "source": err_src,
+                        }
+                    with self._get_records_lock():
+                        records = self._load_hr_records_unlocked()
+                        existing = records.get(rec_key) if isinstance(records.get(rec_key), dict) else {}
+                        detected_at = float(existing.get("detected_at") or now_after)
+                        was_hr_tagged = bool(existing.get("tagged"))
+                        rec_err: Dict[str, Any] = {
+                            "hash": torrent_hash,
+                            "name": hr_info["name"] or existing.get("name", ""),
+                            "site_name": hr_info["site_name"] or existing.get("site_name", ""),
+                            "site_domain": hr_info["site_domain"] or existing.get("site_domain", ""),
+                            "downloader": downloader or existing.get("downloader", ""),
+                            "page_url": safe_page_url or sanitize_detail_page_url(str(existing.get("page_url", ""))),
+                            "torrent_id": torrent_id or existing.get("torrent_id", ""),
+                            "source": hr_info["source"],
+                            "detected_at": detected_at,
+                            "last_seen_at": now_after,
+                            "tagged": was_hr_tagged,
+                            "detail_verifying": False,
+                            "detail_verified": "error",
+                        }
+                        if existing.get("required_seed_hours") is not None:
+                            rec_err["required_seed_hours"] = existing["required_seed_hours"]
+                        if detail_res is not None and detail_res.hr_page_mode:
+                            rec_err["hr_page_mode"] = detail_res.hr_page_mode
+                        elif existing.get("hr_page_mode"):
+                            rec_err["hr_page_mode"] = existing["hr_page_mode"]
+                        records[rec_key] = rec_err
+                        self._warn_if_records_large(records)
+                        self.save_data("hr_records", records)
+                    finalized = True
+                    logger.warning(
+                        f"QB 自动清理：详情页 H&R 核验失败 [{meta['name'] or torrent_hash}] "
+                        f"站点[{meta['site_name'] or meta['site_domain'] or '未知'}] "
+                        f"原因[{err_reason}]，已保守按 H&R 保护"
+                    )
+            finally:
+                if not finalized and verify_token:
+                    with self._get_records_lock():
+                        records = self._load_hr_records_unlocked()
+                        cur = records.get(rec_key)
+                        if isinstance(cur, dict) and cur.get("verify_token") == verify_token:
+                            cur["detail_verifying"] = False
+                            cur["detail_verified"] = "error"
+                            if cur.get("source") == "详情页核验中":
+                                cur["source"] = "详情页核验失败(保守保护)"
+                            cur.pop("verify_token", None)
+                            cur.pop("verify_started_at", None)
+                            records[rec_key] = cur
+                            self.save_data("hr_records", records)
+
+        if hr_info is not None and not was_hr_tagged and self._hr_config.auto_tag and self._hr_config.tags:
+            tags_to_add.append(self._hr_config.primary_tag)
 
         # 2. 若启用自动站点标签，合并入同一批打标列表（避免重复 RPC）
         site_tag = ""
@@ -913,8 +1243,28 @@ class QBAutoClean(_PluginBase):
             )
             if newly_blocked:
                 stats["hr_protected"] += len(newly_blocked)
-                for blocked_item in newly_blocked:
-                    meta["watchlist"].append(blocked_item)
+                blocked_hashes = {b.get("_hash") for b in newly_blocked}
+                meta["watchlist"] = [
+                    item for item in meta.get("watchlist", [])
+                    if item.get("_hash") not in blocked_hashes
+                ]
+                meta["watchlist"].extend(newly_blocked)
+
+            if to_delete and self._hr_site_verify_before_clean:
+                to_delete, site_blocked = self._verify_hr_candidates_with_site_pages(
+                    to_delete=to_delete,
+                    downloader_name=name,
+                    now=now,
+                )
+                if site_blocked:
+                    stats["hr_protected"] += len(site_blocked)
+                    stats["hr_passed"] = max(0, stats["hr_passed"] - len(site_blocked))
+                    site_blocked_hashes = {b.get("_hash") for b in site_blocked}
+                    meta["watchlist"] = [
+                        item for item in meta.get("watchlist", [])
+                        if item.get("_hash") not in site_blocked_hashes
+                    ]
+                    meta["watchlist"].extend(site_blocked)
 
             if to_delete:
                 name_list = "、".join(
@@ -1155,6 +1505,86 @@ class QBAutoClean(_PluginBase):
             verified.append(item)
 
         return verified, blocked_watch_items
+
+    def _verify_hr_candidates_with_site_pages(
+        self,
+        *,
+        to_delete: List[Dict[str, Any]],
+        downloader_name: str,
+        now: float,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """满期清理前对已满足本地做种时长的 H&R 候选二次核验站方 myhr.php/hnr.php 状态页。"""
+        with self._get_records_lock():
+            latest_records = self._load_hr_records_unlocked()
+
+        verifier = self._get_site_verifier()
+        approved: List[Dict[str, Any]] = []
+        blocked_watch: List[Dict[str, Any]] = []
+
+        for item in to_delete:
+            if not item.get("is_hr"):
+                approved.append(item)
+                continue
+
+            h_lower = item["hash"].lower()
+            rec = _lookup_hr_record(latest_records, downloader_name, h_lower) or {}
+            torrent_id = str(rec.get("torrent_id") or "").strip() or extract_torrent_id_from_url(
+                str(rec.get("page_url") or "")
+            )
+            site_domain = str(rec.get("site_domain") or "").strip() or (
+                item["tracker_hosts"][0] if item.get("tracker_hosts") else ""
+            )
+            site_name = str(rec.get("site_name") or "").strip() or (
+                item["resolved_site_names"][0] if item.get("resolved_site_names") else ""
+            )
+            hr_page_mode = str(rec.get("hr_page_mode") or "").strip().lower()
+            if hr_page_mode not in ("hnr", "myhr"):
+                legacy_href = str(rec.get("hnr_nav_href") or "").strip().lower()
+                if "hnr.php" in legacy_href:
+                    hr_page_mode = "hnr"
+                elif "myhr.php" in legacy_href:
+                    hr_page_mode = "myhr"
+                else:
+                    hr_page_mode = ""
+
+            check = verifier.verify_before_clean(
+                torrent_id=torrent_id,
+                site_domain=site_domain,
+                site_name=site_name,
+                hr_page_mode=hr_page_mode,
+                now=now,
+            )
+            if check.allow_delete:
+                logger.info(
+                    f"QB 自动清理[{downloader_name}]：站方 H&R 核验通过 [{item['name']}] {check.reason}"
+                )
+                approved.append(item)
+                continue
+
+            logger.warning(
+                f"QB 自动清理[{downloader_name}]：站方 H&R 核验拦截 [{item['name']}] "
+                f"状态[{check.status}] 原因[{check.reason}]"
+            )
+            status_label = "站方考核中" if check.status == "inspecting" else "站方核验拦截"
+            status_color = "error" if check.status in ("inspecting", "error") else "warning"
+            seeding_sec = parse_non_negative_int(getattr(item["torrent"], "seeding_time", None))
+            ratio_val = parse_non_negative_float(getattr(item["torrent"], "ratio", None))
+            blocked_watch.append({
+                "_hash": h_lower,
+                "_sort_priority": 0,
+                "_sort_remaining": 0.0,
+                "name": item["name"] or h_lower,
+                "site": site_name or site_domain or "未知站点",
+                "source": "站方核验",
+                "rule": status_label,
+                "progress_text": format_duration(seeding_sec) if seeding_sec is not None else "未知",
+                "ratio_text": f"{ratio_val:.2f}" if ratio_val is not None else "-",
+                "status_label": status_label,
+                "status_color": status_color,
+                "reason": check.reason,
+            })
+
+        return approved, blocked_watch
 
     def _collect_candidates(
         self,
@@ -1618,6 +2048,7 @@ class QBAutoClean(_PluginBase):
             "blocked_unknown_tracker",
             "blocked_unknown_tags",
             "blocked_site_lookup_failed",
+            "blocked_detail_verifying",
         ):
             status_label, status_color, priority = "保守保护(异常)", "error", 0
         elif decision.status == "blocked_hr_cleanup_disabled":

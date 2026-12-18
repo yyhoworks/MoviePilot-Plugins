@@ -735,6 +735,24 @@ def find_config_overlaps(
     return messages
 
 
+def should_verify_detail_page(
+    site_domain: str,
+    site_name: str,
+    domains_filter: Sequence[str],
+) -> bool:
+    """判断给定站点是否命中详情页 H&R 核验范围（留空或含 * 表示全部站点）。"""
+    cleaned = [str(d or "").strip() for d in domains_filter if str(d or "").strip()]
+    if not cleaned or any(d == "*" for d in cleaned):
+        return True
+    hosts = [site_domain.lower()] if site_domain else []
+    names = [site_name] if site_name else []
+    for raw in cleaned:
+        pat = normalize_pattern(raw)
+        if pat and pattern_matches_torrent(pat, hosts, [], names, site_domain):
+            return True
+    return False
+
+
 def extract_download_added_metadata(
     event_data: Dict[str, Any],
     site_resolver: Optional[SiteNameResolver] = None,
@@ -763,6 +781,7 @@ def extract_download_added_metadata(
     downloader = str(event_data.get("downloader") or "").strip()
     raw_hr = _read_field(torrent_info, "hit_and_run")
     raw_labels = _read_field(torrent_info, "labels")
+    raw_proxy = _read_field_strict(torrent_info, "site_proxy")
 
     return {
         "hash": torrent_hash,
@@ -773,6 +792,10 @@ def extract_download_added_metadata(
         "downloader": downloader,
         "hit_and_run": normalize_bool(raw_hr, default=False),
         "labels": list(raw_labels) if isinstance(raw_labels, (list, tuple, set)) else [],
+        # 凭据仅在内存中用于当次详情页核验，绝不落盘或打印
+        "site_cookie": str(_read_field(torrent_info, "site_cookie") or "").strip(),
+        "site_ua": str(_read_field(torrent_info, "site_ua") or "").strip(),
+        "site_proxy": None if raw_proxy is _MISSING or raw_proxy is None else normalize_bool(raw_proxy, default=False),
     }
 
 
@@ -1066,6 +1089,20 @@ def evaluate_hr_status(
             site_display=site_display,
         )
 
+    # 4.5 正在异步/并发核验详情页 H&R 的临时保护态 → 绝不放行
+    if hr_record and hr_record.get("detail_verifying"):
+        return HRDecision(
+            is_hr=True,
+            allow_delete=False,
+            status="blocked_detail_verifying",
+            sources=tuple(sources) or ("详情页核验中",),
+            rule_label="正在核验详情页",
+            seeding_seconds=seeding_seconds,
+            ratio=ratio,
+            reason="正在核验种子详情页 H&R 标记，暂缓清理",
+            site_display=site_display,
+        )
+
     # 5. 若用户关闭了「启用 H&R 满期清理」，已识别的 H&R 任务保持永久保护（绝不当普通任务删掉）
     if not hr_config.enabled:
         return HRDecision(
@@ -1080,11 +1117,21 @@ def evaluate_hr_status(
             site_display=site_display,
         )
 
-    # 6. 解析生效考核规则集合（命中多条站点规则时必须全部通过）
-    active_rules: List[HRRule]
+    # 6. 解析生效考核规则集合（支持单种详情页精确时长 + 命中多条站点规则须全部通过）
+    per_torrent_hours = parse_non_negative_float((hr_record or {}).get("required_seed_hours"))
+    per_torrent_rule = (
+        HRRule(pattern="单种详情", min_seed_hours=per_torrent_hours, target_ratio=None, mode="time")
+        if per_torrent_hours is not None and per_torrent_hours > 0
+        else None
+    )
+
+    active_rules: List[HRRule] = []
+    if per_torrent_rule is not None:
+        active_rules.append(per_torrent_rule)
     if matched_rules:
-        active_rules = list(matched_rules)
-    else:
+        active_rules.extend(matched_rules)
+
+    if not active_rules:
         if hr_config.unknown_site_policy == "never_delete":
             return HRDecision(
                 is_hr=True,
