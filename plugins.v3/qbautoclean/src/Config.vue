@@ -746,56 +746,40 @@ onMounted(async () => {
 
 <style scoped>
 .qba-root {
-  --qba-bg: #f5f6f8;
-  --qba-surface: #ffffff;
-  --qba-surface-sub: #f9fafb;
-  --qba-border: #e5e7eb;
-  --qba-border-strong: #d1d5db;
-  --qba-ink: #111827;
-  --qba-ink-2: #4b5563;
-  --qba-ink-3: #6b7280;
-  --qba-primary: #2563eb;
-  --qba-primary-hover: #1d4ed8;
-  --qba-primary-soft: #eff6ff;
-  --qba-primary-border: #bfdbfe;
-  --qba-success: #059669;
-  --qba-success-soft: #ecfdf5;
-  --qba-warn: #d97706;
-  --qba-warn-soft: #fffbeb;
-  --qba-danger: #dc2626;
-  --qba-danger-soft: #fef2f2;
-  --qba-seg-bg: #e9ecef;
-  --qba-shadow: 0 1px 2px rgba(17, 24, 39, 0.05);
+  --qba-bg: transparent;
+  --qba-surface: rgb(var(--v-theme-surface, 255, 255, 255));
+  --qba-surface-sub: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.04);
+  --qba-surface-hover: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.07);
+  --qba-border: rgba(var(--v-border-color, 148, 163, 184), var(--v-border-opacity, 0.16));
+  --qba-border-strong: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.2);
+  --qba-ink: rgba(var(--v-theme-on-surface, 17, 24, 39), var(--v-high-emphasis-opacity, 0.92));
+  --qba-ink-2: rgba(var(--v-theme-on-surface, 17, 24, 39), var(--v-medium-emphasis-opacity, 0.68));
+  --qba-ink-3: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.52);
+  --qba-primary: rgb(var(--v-theme-primary, 141, 81, 249));
+  --qba-on-primary: rgb(var(--v-theme-on-primary, 255, 255, 255));
+  --qba-primary-soft: rgba(var(--v-theme-primary, 141, 81, 249), 0.12);
+  --qba-primary-border: rgba(var(--v-theme-primary, 141, 81, 249), 0.38);
+  --qba-success: rgb(var(--v-theme-success, 5, 150, 105));
+  --qba-success-soft: rgba(var(--v-theme-success, 5, 150, 105), 0.13);
+  --qba-warn: rgb(var(--v-theme-warning, 217, 119, 6));
+  --qba-warn-soft: rgba(var(--v-theme-warning, 217, 119, 6), 0.14);
+  --qba-danger: rgb(var(--v-theme-error, 220, 38, 38));
+  --qba-danger-soft: rgba(var(--v-theme-error, 220, 38, 38), 0.14);
+  --qba-seg-bg: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.06);
+  --qba-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
   color: var(--qba-ink);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-family: inherit;
   line-height: 1.5;
 }
 
 :global(.v-theme--dark) .qba-root {
-  --qba-bg: #11151d;
-  --qba-surface: #181e29;
-  --qba-surface-sub: #1f2735;
-  --qba-border: #2a3446;
-  --qba-border-strong: #39465e;
-  --qba-ink: #eef2f7;
-  --qba-ink-2: #b4c0d2;
-  --qba-ink-3: #8494aa;
-  --qba-primary: #3b82f6;
-  --qba-primary-hover: #2563eb;
-  --qba-primary-soft: rgba(59, 130, 246, 0.16);
-  --qba-primary-border: rgba(96, 165, 250, 0.45);
-  --qba-success: #34d399;
-  --qba-success-soft: rgba(52, 211, 153, 0.14);
-  --qba-warn: #fbbf24;
-  --qba-warn-soft: rgba(251, 191, 36, 0.14);
-  --qba-danger: #f87171;
-  --qba-danger-soft: rgba(248, 113, 113, 0.14);
-  --qba-seg-bg: #11151d;
-  --qba-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  --qba-surface-sub: rgba(var(--v-theme-on-surface, 231, 227, 252), 0.05);
+  --qba-surface-hover: rgba(var(--v-theme-on-surface, 231, 227, 252), 0.09);
+  --qba-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
 }
 
 .qba-root:not(.qba-root--embedded) {
-  background: var(--qba-bg);
+  background: rgb(var(--v-theme-background, 244, 245, 250));
   padding: 20px;
   border-radius: 12px;
 }
@@ -806,7 +790,7 @@ onMounted(async () => {
 }
 .qba-standalone-title { display: flex; align-items: center; gap: 12px; }
 .qba-mark {
-  width: 36px; height: 36px; border-radius: 9px; background: var(--qba-primary); color: #fff;
+  width: 36px; height: 36px; border-radius: 9px; background: var(--qba-primary); color: var(--qba-on-primary);
   display: grid; place-items: center; font-weight: 700; font-size: 14px; flex-shrink: 0;
 }
 .qba-head-row { display: flex; align-items: center; gap: 8px; font-size: 16px; }
@@ -930,6 +914,10 @@ onMounted(async () => {
   padding: 7px 10px; font: inherit; font-size: 13px; color: var(--qba-ink);
   background: var(--qba-surface);
 }
+.qba-select option {
+  background: var(--qba-surface);
+  color: var(--qba-ink);
+}
 .qba-input-sm { padding: 6px 9px; font-size: 12.5px; }
 .qba-input:focus, .qba-select:focus {
   outline: none; border-color: var(--qba-primary);
@@ -943,17 +931,17 @@ onMounted(async () => {
   padding: 7px 14px; border-radius: 8px; cursor: pointer;
   display: inline-flex; align-items: center; gap: 6px; transition: 0.15s;
 }
-.qba-btn:hover:not(:disabled) { background: var(--qba-surface-sub); }
+.qba-btn:hover:not(:disabled) { background: var(--qba-surface-hover); }
 .qba-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .qba-btn-sm { padding: 5px 10px; font-size: 12px; }
-.qba-btn-primary { background: var(--qba-primary); border-color: var(--qba-primary); color: #fff; }
-.qba-btn-primary:hover:not(:disabled) { background: var(--qba-primary-hover); border-color: var(--qba-primary-hover); }
+.qba-btn-primary { background: var(--qba-primary); border-color: var(--qba-primary); color: var(--qba-on-primary); }
+.qba-btn-primary:hover:not(:disabled) { filter: brightness(0.92); background: var(--qba-primary); border-color: var(--qba-primary); }
 .qba-btn-ghost { border-color: transparent; background: transparent; color: var(--qba-ink-2); }
-.qba-btn-ghost:hover:not(:disabled) { background: var(--qba-surface-sub); color: var(--qba-ink); }
+.qba-btn-ghost:hover:not(:disabled) { background: var(--qba-surface-hover); color: var(--qba-ink); }
 .qba-btn-danger-text { border-color: transparent; background: transparent; color: var(--qba-danger); }
 .qba-btn-danger-text:hover { background: var(--qba-danger-soft); }
-.qba-btn-dark-ghost { background: transparent; border-color: #4b5563; color: #e5e7eb; }
-.qba-btn-dark-ghost:hover:not(:disabled) { background: rgba(255, 255, 255, 0.08); }
+.qba-btn-dark-ghost { background: transparent; border-color: var(--qba-border-strong); color: var(--qba-ink-2); }
+.qba-btn-dark-ghost:hover:not(:disabled) { background: var(--qba-surface-hover); color: var(--qba-ink); }
 
 .qba-advanced {
   background: var(--qba-surface); border: 1px solid var(--qba-border);
@@ -989,9 +977,10 @@ onMounted(async () => {
 
 .qba-save-bar {
   position: sticky; bottom: 14px; margin-top: 16px;
-  background: #111827; color: #f9fafb; border-radius: 12px;
+  background: var(--qba-surface); color: var(--qba-ink);
+  border: 1px solid var(--qba-primary-border); border-radius: 12px;
   padding: 11px 18px; display: none; align-items: center; justify-content: space-between; gap: 12px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28); z-index: 20; font-size: 13px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22); z-index: 20; font-size: 13px; font-weight: 500;
 }
 .qba-save-bar.visible { display: flex; }
 

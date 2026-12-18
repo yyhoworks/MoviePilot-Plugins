@@ -1,5 +1,14 @@
 ---
 
+# QB 任务管家（QBAutoClean）v1.4.1 全面适配 MoviePilot 原生主题变量（2026-12-18）
+
+## 本轮更新
+
+- 将 `Page.vue` 与 `Config.vue` 的配色全面重构为直接继承 MoviePilot 宿主 Vuetify 3 主题 CSS 变量（`--v-theme-primary`、`--v-theme-surface`、`--v-theme-on-surface`、`--v-theme-success/warning/error`、`--v-border-color`），外层背景透明直透宿主画布，去除硬编码蓝色与黑底悬浮条，并修复暗色模式下 `<select><option>` 白底问题。
+- 递增版本号至 `v1.4.1` 刷新联邦入口 `?v=1.4.1` 缓存键；`npm test`（4/4）与 `pytest`（61/61）全绿。
+
+---
+
 # QB 任务管家（QBAutoClean）v1.4.0 Vue 3 联邦工作台（方案 A 清爽原生风）（2026-12-18）
 
 ## 背景

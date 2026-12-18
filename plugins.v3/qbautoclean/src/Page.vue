@@ -293,7 +293,7 @@ const props = defineProps({
   api: { type: Object, default: () => ({}) },
   initialConfig: { type: Object, default: () => ({}) },
   config: { type: Object, default: () => ({}) },
-  version: { type: String, default: '1.4.0' },
+  version: { type: String, default: '1.4.1' },
 })
 
 const emit = defineEmits(['save'])
@@ -501,55 +501,39 @@ onUnmounted(() => {
 
 <style scoped>
 .qba-page {
-  --qba-bg: #f5f6f8;
-  --qba-surface: #ffffff;
-  --qba-surface-sub: #f9fafb;
-  --qba-border: #e5e7eb;
-  --qba-border-strong: #d1d5db;
-  --qba-ink: #111827;
-  --qba-ink-2: #4b5563;
-  --qba-ink-3: #6b7280;
-  --qba-primary: #2563eb;
-  --qba-primary-hover: #1d4ed8;
-  --qba-primary-soft: #eff6ff;
-  --qba-primary-border: #bfdbfe;
-  --qba-success: #059669;
-  --qba-success-soft: #ecfdf5;
-  --qba-warn: #d97706;
-  --qba-warn-soft: #fffbeb;
-  --qba-danger: #dc2626;
-  --qba-danger-soft: #fef2f2;
-  --qba-seg-bg: #e9ecef;
-  --qba-shadow: 0 1px 2px rgba(17, 24, 39, 0.05);
+  --qba-bg: transparent;
+  --qba-surface: rgb(var(--v-theme-surface, 255, 255, 255));
+  --qba-surface-sub: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.04);
+  --qba-surface-hover: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.07);
+  --qba-border: rgba(var(--v-border-color, 148, 163, 184), var(--v-border-opacity, 0.16));
+  --qba-border-strong: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.2);
+  --qba-ink: rgba(var(--v-theme-on-surface, 17, 24, 39), var(--v-high-emphasis-opacity, 0.92));
+  --qba-ink-2: rgba(var(--v-theme-on-surface, 17, 24, 39), var(--v-medium-emphasis-opacity, 0.68));
+  --qba-ink-3: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.52);
+  --qba-primary: rgb(var(--v-theme-primary, 141, 81, 249));
+  --qba-on-primary: rgb(var(--v-theme-on-primary, 255, 255, 255));
+  --qba-primary-soft: rgba(var(--v-theme-primary, 141, 81, 249), 0.12);
+  --qba-primary-border: rgba(var(--v-theme-primary, 141, 81, 249), 0.38);
+  --qba-success: rgb(var(--v-theme-success, 5, 150, 105));
+  --qba-success-soft: rgba(var(--v-theme-success, 5, 150, 105), 0.13);
+  --qba-warn: rgb(var(--v-theme-warning, 217, 119, 6));
+  --qba-warn-soft: rgba(var(--v-theme-warning, 217, 119, 6), 0.14);
+  --qba-danger: rgb(var(--v-theme-error, 220, 38, 38));
+  --qba-danger-soft: rgba(var(--v-theme-error, 220, 38, 38), 0.14);
+  --qba-seg-bg: rgba(var(--v-theme-on-surface, 17, 24, 39), 0.06);
+  --qba-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
   background: var(--qba-bg);
   color: var(--qba-ink);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-family: inherit;
   line-height: 1.5;
-  padding: 20px 18px 44px;
+  padding: 6px 4px 36px;
   min-height: 100%;
 }
 
 :global(.v-theme--dark) .qba-page {
-  --qba-bg: #11151d;
-  --qba-surface: #181e29;
-  --qba-surface-sub: #1f2735;
-  --qba-border: #2a3446;
-  --qba-border-strong: #39465e;
-  --qba-ink: #eef2f7;
-  --qba-ink-2: #b4c0d2;
-  --qba-ink-3: #8494aa;
-  --qba-primary: #3b82f6;
-  --qba-primary-hover: #2563eb;
-  --qba-primary-soft: rgba(59, 130, 246, 0.16);
-  --qba-primary-border: rgba(96, 165, 250, 0.45);
-  --qba-success: #34d399;
-  --qba-success-soft: rgba(52, 211, 153, 0.14);
-  --qba-warn: #fbbf24;
-  --qba-warn-soft: rgba(251, 191, 36, 0.14);
-  --qba-danger: #f87171;
-  --qba-danger-soft: rgba(248, 113, 113, 0.14);
-  --qba-seg-bg: #181e29;
-  --qba-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  --qba-surface-sub: rgba(var(--v-theme-on-surface, 231, 227, 252), 0.05);
+  --qba-surface-hover: rgba(var(--v-theme-on-surface, 231, 227, 252), 0.09);
+  --qba-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
 }
 
 .qba-shell { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
@@ -561,7 +545,7 @@ onUnmounted(() => {
 }
 .qba-brand-block { display: flex; align-items: center; gap: 13px; }
 .qba-brand-mark {
-  width: 38px; height: 38px; border-radius: 10px; background: var(--qba-primary); color: #fff;
+  width: 38px; height: 38px; border-radius: 10px; background: var(--qba-primary); color: var(--qba-on-primary);
   display: grid; place-items: center; font-weight: 700; font-size: 15px; flex-shrink: 0;
 }
 .qba-brand-title { font-size: 16.5px; font-weight: 650; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -582,11 +566,11 @@ onUnmounted(() => {
   font: inherit; font-size: 13px; font-weight: 500; padding: 7px 13px; border-radius: 8px; cursor: pointer;
   transition: 0.15s;
 }
-.qba-btn:hover:not(:disabled) { background: var(--qba-surface-sub); }
+.qba-btn:hover:not(:disabled) { background: var(--qba-surface-hover); }
 .qba-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .qba-btn-sm { padding: 5px 11px; font-size: 12px; }
-.qba-btn-primary { background: var(--qba-primary); border-color: var(--qba-primary); color: #fff; }
-.qba-btn-primary:hover:not(:disabled) { background: var(--qba-primary-hover); border-color: var(--qba-primary-hover); }
+.qba-btn-primary { background: var(--qba-primary); border-color: var(--qba-primary); color: var(--qba-on-primary); }
+.qba-btn-primary:hover:not(:disabled) { filter: brightness(0.92); background: var(--qba-primary); border-color: var(--qba-primary); }
 
 .qba-tabs-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .qba-segmented { display: inline-flex; background: var(--qba-seg-bg); padding: 3px; border-radius: 10px; gap: 2px; border: 1px solid var(--qba-border); }
@@ -705,8 +689,10 @@ tr.qba-clickable:hover { background: var(--qba-surface-sub); }
 
 .qba-toast {
   position: fixed; top: 20px; right: 20px; z-index: 1300;
-  background: #111827; color: #fff; padding: 10px 16px; border-radius: 10px;
-  font-size: 13px; font-weight: 500; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.3);
+  background: var(--qba-surface); color: var(--qba-ink);
+  border: 1px solid var(--qba-primary-border);
+  padding: 10px 16px; border-radius: 10px;
+  font-size: 13px; font-weight: 500; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.24);
   opacity: 0; transform: translateY(-8px); pointer-events: none; transition: 0.2s;
 }
 .qba-toast.show { opacity: 1; transform: translateY(0); }
