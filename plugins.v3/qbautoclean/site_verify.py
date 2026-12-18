@@ -695,6 +695,17 @@ def _cred_fingerprint(creds: Dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
+def _extract_hnr_id_href(doc: _DomNode) -> str:
+    """仅在内存态从同站导航栏提取纯数字参数的 hnr.php?id=<digits>（绝不落盘或打印）。"""
+    for node in doc.walk():
+        if node.tag != "a":
+            continue
+        href = (node.attrs.get("href") or "").strip()
+        if re.fullmatch(r"/?hnr\.php\?id=\d+", href, re.I):
+            return href
+    return ""
+
+
 class SiteHRVerifier:
     """站点 H&R 核验器（严格同站校验、无跨站重定向、按凭据指纹隔离的线程安全缓存）。"""
 
@@ -1071,6 +1082,7 @@ class SiteHRVerifier:
         expected_scheme: str,
         expected_port: Optional[int],
         now: float,
+        _allow_nav_retry: bool = True,
     ) -> _CachedSiteHRPage:
         try:
             code, final, html = self._do_same_site_get(
@@ -1098,6 +1110,27 @@ class SiteHRVerifier:
         doc = _parse_html(html)
         valid, active_ids, has_more = _extract_table_torrent_ids_and_paging(doc, "hnr", current_page=0)
         if not valid:
+            # 部分站点无参访问 /hnr.php 会提示“您无权访问此页面”，需携带导航栏中的 hnr.php?id=<digits>；
+            # 仅在当前内存会话内跟随 1 次同站链接，绝不落盘或记录用户 ID。
+            if _allow_nav_retry:
+                nav_href = _extract_hnr_id_href(doc)
+                if nav_href:
+                    retry_url = urljoin(final or url, nav_href)
+                    if retry_url != url and is_safe_same_site_url(
+                        retry_url,
+                        allowed_domains,
+                        expected_scheme=expected_scheme,
+                        expected_port=expected_port,
+                    ):
+                        return self._fetch_hnr_active_page(
+                            retry_url,
+                            creds=creds,
+                            allowed_domains=allowed_domains,
+                            expected_scheme=expected_scheme,
+                            expected_port=expected_port,
+                            now=now,
+                            _allow_nav_retry=False,
+                        )
             return _CachedSiteHRPage(fetched_at=now, mode="error", error_reason="hnr.php 页面结构无法确认")
         return _CachedSiteHRPage(
             fetched_at=now,

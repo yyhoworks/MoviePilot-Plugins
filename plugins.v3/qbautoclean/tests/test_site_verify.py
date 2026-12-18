@@ -415,6 +415,38 @@ class TestSiteHRVerifier:
         assert r3.allow_delete is True
         assert state["calls"] > calls_after_1
 
+    def test_hnr_discovers_userid_link_in_memory_without_persisting_when_bare_hnr_denied(self):
+        denied_with_nav = """<!DOCTYPE html><html><head><title>DemoPT :: H&amp;R</title></head><body>
+        <table id="info_block"><tr><td><a href="hnr.php?id=54321">H&amp;R:</a> 0</td></tr></table>
+        <table id="outer"><tr><td>错误 您无权访问此页面。</td></tr></table></body></html>"""
+
+        requested = []
+
+        def fake_get(url, creds):
+            requested.append(url)
+            if url.endswith("/hnr.php"):
+                return 200, url, denied_with_nav
+            if url.endswith("/hnr.php?id=54321"):
+                return 200, url, ACTIVE_HNR_CLEAR_HTML
+            raise AssertionError(f"unexpected url: {url}")
+
+        verifier = site_verify.SiteHRVerifier(
+            site_loader=lambda d, n: {"url": "https://demoisland.example", "cookie": "c=1", "ua": "UA", "proxy": False},
+            http_get=fake_get,
+        )
+        res = verifier.verify_before_clean(
+            torrent_id="161164",
+            site_domain="demoisland.example",
+            hr_page_mode="hnr",
+            now=100.0,
+        )
+        assert res.allow_delete is True
+        assert res.status == "passed"
+        assert requested == [
+            "https://demoisland.example/hnr.php",
+            "https://demoisland.example/hnr.php?id=54321",
+        ]
+
 
 class TestPluginV130EndToEnd:
     def _event(self, h: str, title: str, page_url: str, *, hit_and_run: bool = False):
