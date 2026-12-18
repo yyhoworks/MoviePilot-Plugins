@@ -297,7 +297,7 @@ const props = defineProps({
   api: { type: Object, default: () => ({}) },
   initialConfig: { type: Object, default: () => ({}) },
   config: { type: Object, default: () => ({}) },
-  version: { type: String, default: '1.4.2' },
+  version: { type: String, default: '1.4.3' },
 })
 
 const emit = defineEmits(['save', 'close', 'switch', 'layout'])

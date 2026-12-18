@@ -133,111 +133,134 @@
         </div>
       </section>
 
-      <!-- Visual Site Picker Matrix -->
+      <!-- Visual Site Picker (Selected-only removable chips + on-demand picker) -->
       <section class="qba-card">
         <div class="qba-card-head">
           <div>
-            <h2 class="qba-card-title">详情页 H&amp;R 核验站点（点选配置）</h2>
+            <h2 class="qba-card-title">详情页 H&amp;R 核验站点</h2>
             <p class="qba-card-desc">
-              直接读取 MoviePilot 已启用站点；建议只勾选 NexusPHP 站，避免公开番剧站或异构站触发保守拦截。留空表示全部带详情链接站点。
+              仅展示已启用的核验站点，点标签上的 <code>×</code> 可直接删除；需要新增时点下方按钮从 MP 站点挑选或手动添加。
             </p>
           </div>
           <div class="qba-btn-group">
-            <button type="button" class="qba-btn qba-btn-sm" @click="selectAllNexusSites">一键全选 NexusPHP 站</button>
-            <button type="button" class="qba-btn qba-btn-ghost qba-btn-sm" @click="clearDetailDomains">清空</button>
+            <button type="button" class="qba-btn qba-btn-sm" @click="selectAllNexusSites">一键填入 NexusPHP 站</button>
+            <button
+              v-if="selectedDisplaySites.length || isWildcardSelected"
+              type="button"
+              class="qba-btn qba-btn-ghost qba-btn-sm"
+              @click="clearDetailDomains"
+            >
+              清空
+            </button>
           </div>
         </div>
         <div class="qba-card-body">
-          <div class="qba-site-toolbar">
-            <input
-              v-model="siteKeyword"
-              type="text"
-              class="qba-input qba-input-sm"
-              placeholder="搜索站名或域名..."
-            />
+          <div v-if="isAllSitesMode" class="qba-alert qba-alert-info" style="margin-bottom: 12px;">
+            <span>
+              当前未限定具体站点（{{ isWildcardSelected ? '通配符 *' : '列表为空' }}），默认核验<strong>全部</strong>带详情页链接的站点。若只想核验指定站点，请从下方添加或点右上角「一键填入 NexusPHP 站」。
+            </span>
+          </div>
+
+          <!-- Selected removable chips ONLY -->
+          <div v-if="selectedDisplaySites.length" class="qba-selected-block">
+            <div class="qba-site-group-head">
+              <span>已启用详情页核验（点 × 直接移除）</span>
+              <span class="qba-count-accent">共 {{ selectedDisplaySites.length }} 个</span>
+            </div>
+            <div class="qba-chip-grid">
+              <span
+                v-for="item in selectedDisplaySites"
+                :key="item.domain"
+                class="qba-selected-chip"
+                :title="item.domain"
+              >
+                <span>{{ item.name }}</span>
+                <span v-if="item.arch && item.arch !== 'NexusPHP'" class="qba-chip-arch">{{ item.arch }}</span>
+                <button
+                  type="button"
+                  class="qba-chip-del-btn"
+                  :title="`移除 ${item.name} (${item.domain})`"
+                  :aria-label="`移除 ${item.name}`"
+                  @click="removeDomain(item.domain)"
+                >
+                  ×
+                </button>
+              </span>
+            </div>
+          </div>
+
+          <!-- Add Toolbar -->
+          <div class="qba-site-toolbar" :style="selectedDisplaySites.length ? 'margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--qba-border);' : ''">
+            <button
+              type="button"
+              class="qba-btn qba-btn-sm"
+              @click="pickerOpen = !pickerOpen"
+            >
+              {{ pickerOpen ? '收起 MP 站点候选 ▴' : `+ 从 MP 站点添加（剩余 ${unselectedSites.length} 站）▾` }}
+            </button>
             <div class="qba-custom-add">
               <input
                 v-model="customDomainInput"
                 type="text"
                 class="qba-input qba-input-sm"
-                placeholder="手动追加域名（可选）"
+                placeholder="手动输入域名添加..."
                 @keydown.enter.prevent="addCustomDomain"
               />
               <button type="button" class="qba-btn qba-btn-sm" @click="addCustomDomain">添加</button>
             </div>
           </div>
 
-          <div v-if="isAllSitesMode" class="qba-alert qba-alert-info" style="margin-bottom: 12px;">
-            <span>
-              当前为<strong>全部站点</strong>模式（{{ isWildcardSelected ? '配置为通配符 *' : '未指定站点即默认全站' }}）：所有带详情页链接的站点都会核验。点击下方任意站点即可切换为「仅核验已选站点」模式。
-            </span>
-          </div>
+          <!-- On-demand Candidate Picker (only unselected sites) -->
+          <div v-if="pickerOpen" class="qba-picker-drawer">
+            <div class="qba-picker-search-row">
+              <input
+                v-model="siteKeyword"
+                type="text"
+                class="qba-input qba-input-sm"
+                placeholder="搜索未添加的站名或域名..."
+              />
+            </div>
 
-          <div class="qba-sites-scroll">
-            <div v-if="filteredNexusSites.length" class="qba-site-group">
+            <div v-if="filteredUnselectedNexus.length" class="qba-site-group">
               <div class="qba-site-group-head">
-                <span>标准 NexusPHP 站点（推荐勾选）</span>
-                <span class="qba-count-accent">已选 {{ selectedNexusCount }} / {{ nexusSites.length }}</span>
+                <span>未添加的 NexusPHP 站点（点击加入）</span>
               </div>
               <div class="qba-chip-grid">
                 <button
-                  v-for="site in filteredNexusSites"
+                  v-for="site in filteredUnselectedNexus"
                   :key="site.domain"
                   type="button"
                   class="qba-site-chip"
-                  :class="{ selected: isDomainSelected(site.domain) }"
-                  :title="site.domain"
-                  @click="toggleDomain(site.domain)"
+                  :title="`点击加入：${site.domain}`"
+                  @click="addDomain(site.domain)"
                 >
-                  <span class="qba-chip-check">{{ isDomainSelected(site.domain) ? '✓' : '+' }}</span>
-                  <span>{{ site.name }}</span>
-                  <span class="qba-chip-dom">{{ site.domain }}</span>
+                  <span>+ {{ site.name }}</span>
                 </button>
               </div>
             </div>
 
-            <div v-if="filteredOtherSites.length" class="qba-site-group">
+            <div v-if="filteredUnselectedOther.length" class="qba-site-group">
               <div class="qba-site-group-head">
-                <span>非 NexusPHP / 公开站（建议不勾选详情页核验；有 H&amp;R 者请放下方兜底规则）</span>
+                <span>未添加的非 NexusPHP / 公开站（一般无需加入）</span>
               </div>
               <div class="qba-chip-grid">
                 <button
-                  v-for="site in filteredOtherSites"
+                  v-for="site in filteredUnselectedOther"
                   :key="site.domain"
                   type="button"
                   class="qba-site-chip"
-                  :class="{ selected: isDomainSelected(site.domain) }"
-                  :title="site.domain"
-                  @click="toggleDomain(site.domain)"
+                  :title="`点击加入：${site.domain}`"
+                  @click="addDomain(site.domain)"
                 >
-                  <span class="qba-chip-check">{{ isDomainSelected(site.domain) ? '✓' : '+' }}</span>
-                  <span>{{ site.name }}</span>
+                  <span>+ {{ site.name }}</span>
                   <span class="qba-chip-arch">{{ site.arch }}</span>
                 </button>
               </div>
             </div>
 
-            <div v-if="orphanDomains.length" class="qba-site-group">
-              <div class="qba-site-group-head">
-                <span>已手动配置的额外域名（点击可移除）</span>
-              </div>
-              <div class="qba-chip-grid">
-                <button
-                  v-for="dom in orphanDomains"
-                  :key="dom"
-                  type="button"
-                  class="qba-site-chip selected"
-                  @click="toggleDomain(dom)"
-                >
-                  <span>✓ {{ dom }}</span>
-                  <span class="qba-chip-dom">×</span>
-                </button>
-              </div>
+            <div v-if="!filteredUnselectedNexus.length && !filteredUnselectedOther.length" class="qba-empty-inline">
+              {{ unselectedSites.length ? '没有匹配的未添加站点。' : 'MoviePilot 中全部启用站点均已添加。' }}
             </div>
-          </div>
-
-          <div v-if="!availableSites.length" class="qba-empty-inline">
-            暂未读取到 MoviePilot 启用站点列表，你仍可在上方输入框手动追加域名，或留空代表全部站点。
           </div>
         </div>
       </section>
@@ -566,6 +589,7 @@ const props = defineProps({
 const emit = defineEmits(['save', 'close', 'switch', 'layout'])
 
 const localTab = ref('hr')
+const pickerOpen = ref(false)
 const siteKeyword = ref('')
 const customDomainInput = ref('')
 const fetchedSites = ref([])
@@ -586,7 +610,13 @@ const availableDownloaders = computed(() =>
 )
 
 const nexusSites = computed(() => availableSites.value.filter(s => s.is_nexusphp))
-const otherSites = computed(() => availableSites.value.filter(s => !s.is_nexusphp))
+const siteByDomainMap = computed(() => {
+  const m = new Map()
+  for (const s of availableSites.value) {
+    m.set(String(s.domain || '').toLowerCase(), s)
+  }
+  return m
+})
 
 function matchKeyword(site) {
   const kw = siteKeyword.value.trim().toLowerCase()
@@ -594,20 +624,33 @@ function matchKeyword(site) {
   return `${site.name || ''} ${site.domain || ''} ${site.arch || ''}`.toLowerCase().includes(kw)
 }
 
-const filteredNexusSites = computed(() => nexusSites.value.filter(matchKeyword))
-const filteredOtherSites = computed(() => otherSites.value.filter(matchKeyword))
-
 const isWildcardSelected = computed(() => form.hr_detail_verify_domains_list.some(d => d.trim() === '*'))
 const isAllSitesMode = computed(() => isWildcardSelected.value || form.hr_detail_verify_domains_list.length === 0)
 const selectedDomainSet = computed(
   () => new Set(form.hr_detail_verify_domains_list.filter(d => d.trim() !== '*').map(d => d.toLowerCase()))
 )
-const selectedNexusCount = computed(() => nexusSites.value.filter(s => selectedDomainSet.value.has(s.domain.toLowerCase())).length)
 
-const orphanDomains = computed(() => {
-  const known = new Set(availableSites.value.map(s => s.domain.toLowerCase()))
-  return form.hr_detail_verify_domains_list.filter(d => d.trim() !== '*' && !known.has(d.toLowerCase()))
-})
+const selectedDisplaySites = computed(() =>
+  form.hr_detail_verify_domains_list
+    .filter(d => d.trim() !== '*')
+    .map(dom => {
+      const low = dom.toLowerCase()
+      const hit = siteByDomainMap.value.get(low)
+      return hit
+        ? { name: hit.name, domain: hit.domain, arch: hit.arch }
+        : { name: dom, domain: dom, arch: '自定义' }
+    })
+)
+
+const unselectedSites = computed(() =>
+  availableSites.value.filter(s => !selectedDomainSet.value.has(String(s.domain || '').toLowerCase()))
+)
+const filteredUnselectedNexus = computed(() =>
+  unselectedSites.value.filter(s => s.is_nexusphp && matchKeyword(s))
+)
+const filteredUnselectedOther = computed(() =>
+  unselectedSites.value.filter(s => !s.is_nexusphp && matchKeyword(s))
+)
 
 const primaryHrTag = computed(() => parseCsvTokens(form.hr_tags)[0] || 'H&R')
 const isDirty = computed(() => ready.value && serializeSnapshot(form) !== savedSnapshot.value)
@@ -626,16 +669,21 @@ function stripWildcard() {
   form.hr_detail_verify_domains_list = form.hr_detail_verify_domains_list.filter(d => d.trim() !== '*')
 }
 
-function toggleDomain(domain) {
+function addDomain(domain) {
   const low = String(domain || '').trim().toLowerCase()
   if (!low) return
   stripWildcard()
-  const idx = form.hr_detail_verify_domains_list.findIndex(d => d.toLowerCase() === low)
-  if (idx >= 0) {
-    form.hr_detail_verify_domains_list.splice(idx, 1)
-  } else {
+  if (!isDomainSelected(low)) {
     form.hr_detail_verify_domains_list.push(low)
   }
+}
+
+function removeDomain(domain) {
+  const low = String(domain || '').trim().toLowerCase()
+  if (!low) return
+  form.hr_detail_verify_domains_list = form.hr_detail_verify_domains_list.filter(
+    d => d.trim().toLowerCase() !== low
+  )
 }
 
 function selectAllNexusSites() {
@@ -899,34 +947,47 @@ onMounted(async () => {
 .qba-custom-add { display: flex; align-items: center; gap: 6px; }
 .qba-custom-add .qba-input { width: 200px; }
 
-.qba-sites-scroll {
-  max-height: 204px;
-  overflow-y: auto;
-  padding-right: 4px;
+.qba-selected-block { display: flex; flex-direction: column; gap: 6px; }
+.qba-selected-chip {
+  border: 1px solid var(--qba-primary-border);
+  background: var(--qba-primary-soft);
+  color: var(--qba-primary);
+  font-size: 12.5px; font-weight: 600;
+  padding: 3px 6px 3px 10px; border-radius: 8px;
+  display: inline-flex; align-items: center; gap: 6px;
 }
-.qba-site-group { margin-top: 11px; }
-.qba-site-group:first-of-type { margin-top: 0; }
+.qba-chip-del-btn {
+  width: 18px; height: 18px; border-radius: 50%; border: 0;
+  background: transparent; color: var(--qba-primary);
+  font-size: 14px; line-height: 1; cursor: pointer;
+  display: inline-grid; place-items: center; transition: 0.12s;
+}
+.qba-chip-del-btn:hover {
+  background: var(--qba-danger-soft); color: var(--qba-danger);
+}
+.qba-picker-drawer {
+  margin-top: 12px; padding: 12px 14px; border-radius: 10px;
+  background: var(--qba-surface-sub); border: 1px solid var(--qba-border);
+  display: flex; flex-direction: column; gap: 11px;
+}
+.qba-picker-search-row { max-width: 260px; }
+.qba-site-group { margin-top: 0; }
 .qba-site-group-head {
-  font-size: 11.5px; font-weight: 600; color: var(--qba-ink-3);
-  margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between;
+  font-size: 12px; font-weight: 600; color: var(--qba-ink-3);
+  margin-bottom: 7px; display: flex; align-items: center; justify-content: space-between;
 }
 .qba-count-accent { color: var(--qba-primary); }
 
-.qba-chip-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.qba-chip-grid { display: flex; flex-wrap: wrap; gap: 7px; }
 .qba-site-chip {
   border: 1px solid var(--qba-border-strong); background: var(--qba-surface); color: var(--qba-ink-2);
   font: inherit; font-size: 12px; font-weight: 500;
-  padding: 4px 9px; border-radius: 7px; cursor: pointer;
+  padding: 4px 10px; border-radius: 8px; cursor: pointer;
   display: inline-flex; align-items: center; gap: 5px; transition: 0.12s;
 }
-.qba-site-chip:hover { border-color: var(--qba-primary); color: var(--qba-ink); }
-.qba-site-chip.selected {
-  background: var(--qba-primary-soft); border-color: var(--qba-primary-border);
-  color: var(--qba-primary); font-weight: 600;
-}
-.qba-chip-dom { font-size: 10.5px; color: var(--qba-ink-3); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.qba-site-chip:hover { border-color: var(--qba-primary); color: var(--qba-primary); background: var(--qba-primary-soft); }
 .qba-chip-arch {
-  font-size: 10px; padding: 1px 5px; border-radius: 999px;
+  font-size: 10.5px; padding: 1px 5px; border-radius: 999px;
   background: var(--qba-surface-sub); color: var(--qba-ink-3);
 }
 
