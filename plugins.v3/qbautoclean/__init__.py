@@ -68,7 +68,7 @@ from .site_verify import (
     extract_torrent_id_from_url,
     sanitize_detail_page_url,
 )
-from .views import build_form, build_page
+from .views import DEFAULT_CONFIG, build_form, build_page
 
 
 def _make_record_key(downloader: str, torrent_hash: str) -> str:
@@ -121,7 +121,7 @@ class QBAutoClean(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/yyhoworks/MoviePilot-Plugins/main/icons/qbautoclean.png"
     # 插件版本
-    plugin_version = "1.3.1"
+    plugin_version = "1.4.0"
     # 插件作者
     plugin_author = "Felix Yang"
     # 作者主页
@@ -162,22 +162,20 @@ class QBAutoClean(_PluginBase):
     _RECENT_TAG_PROTECT_SECONDS = 600.0
     # 非 H&R 新任务待补站点标签的保留上限（24 小时）
     _PENDING_SITE_TAG_TTL_SECONDS = 86400.0
+    # 最近清理历史最大保留条数
+    _MAX_CLEAN_HISTORY = 50
+
+    def _get_run_lock(self) -> threading.Lock:
+        """原子获取实例级清理执行锁，防止定时巡检、远程命令与手动按钮并发重叠执行。"""
+        return self.__dict__.setdefault("_run_lock", threading.Lock())
 
     def _get_records_lock(self) -> threading.Lock:
-        """惰性初始化实例级记录锁，防止并发事件/定时任务覆写持久化记录。"""
-        lock = self.__dict__.get("_records_lock")
-        if lock is None:
-            lock = threading.Lock()
-            self._records_lock = lock
-        return lock
+        """原子获取实例级记录锁，防止并发事件/定时任务覆写持久化记录。"""
+        return self.__dict__.setdefault("_records_lock", threading.Lock())
 
     def _get_tag_ops_lock(self) -> threading.Lock:
-        """惰性初始化实例级标签操作锁，串行化并发事件打标与孤儿空标签清理（绝不与 _records_lock 嵌套）。"""
-        lock = self.__dict__.get("_tag_ops_lock")
-        if lock is None:
-            lock = threading.Lock()
-            self._tag_ops_lock = lock
-        return lock
+        """原子获取实例级标签操作锁，串行化并发事件打标与孤儿空标签清理（绝不与 _records_lock 嵌套）。"""
+        return self.__dict__.setdefault("_tag_ops_lock", threading.Lock())
 
     def _get_recent_tag_map(self) -> Dict[str, float]:
         """获取实例级近期打标保护表（调用方需持有 _tag_ops_lock）。"""
@@ -285,7 +283,9 @@ class QBAutoClean(_PluginBase):
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """读取配置并初始化插件运行状态。"""
         self.stop_service()
+        self._get_run_lock()
         self._get_records_lock()
+        self._get_tag_ops_lock()
         # 配置重载时清理旧的站方状态页缓存，避免沿用旧站点配置/凭据快照
         old_verifier = self.__dict__.get("_site_verifier")
         if old_verifier is not None and hasattr(old_verifier, "clear_cache"):
@@ -416,9 +416,313 @@ class QBAutoClean(_PluginBase):
             }
         ]
 
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        """声明插件使用 Vue 3 联邦组件渲染配置与监控页面。"""
+        return "vue", "dist/assets"
+
     def get_api(self) -> List[Dict[str, Any]]:
-        """本插件不注册 API。"""
+        """注册 Vue 联邦工作台所需的只读与操作 API。"""
+        return [
+            {
+                "path": "/status",
+                "endpoint": self.status_api,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "获取 QB 任务管家实时状态、保护队列、历史与站点清单",
+            },
+            {
+                "path": "/dry_run",
+                "endpoint": self.dry_run_api,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "执行一次模拟演练预览（不修改标签、不删除任务）",
+            },
+            {
+                "path": "/run_now",
+                "endpoint": self.run_now_api,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即执行一次清理（严格遵守 H&R 与站方核验规则，仅删任务保文件）",
+            },
+            {
+                "path": "/refresh_site_cache",
+                "endpoint": self.refresh_site_cache_api,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清空站方 H&R 状态页缓存并立即演练复核一次",
+            },
+        ]
+
+    @staticmethod
+    def _list_qb_downloaders() -> List[Dict[str, str]]:
+        """获取 MoviePilot 中已配置的 qBittorrent 下载器选项。"""
+        options: List[Dict[str, str]] = []
+        try:
+            configs = DownloaderHelper().get_configs() or {}
+            for item in configs.values():
+                if str(getattr(item, "type", "") or "").lower() == "qbittorrent":
+                    name = str(getattr(item, "name", "") or "").strip()
+                    if name:
+                        options.append({"title": name, "value": name})
+        except Exception as err:
+            logger.debug(f"QB 自动清理获取下载器列表失败：{err}")
+        return options
+
+    @staticmethod
+    def _list_safe_mp_sites() -> List[Dict[str, Any]]:
+        """读取 MoviePilot 已启用站点的脱敏基础信息（严禁返回 Cookie/Token/UA/RSS 等敏感字段）。"""
+        sites_out: List[Dict[str, Any]] = []
+        try:
+            from app.db.oper.site import SiteOper
+        except Exception:
+            return sites_out
+        try:
+            active_sites = SiteOper().list_active() or []
+        except Exception as err:
+            logger.debug(f"QB 自动清理读取启用站点列表失败：{err}")
+            return sites_out
+
+        helper = None
+        try:
+            helper = SitesHelper()
+        except Exception:
+            helper = None
+
+        seen_domains: Set[str] = set()
+        for site in active_sites:
+            domain = str(getattr(site, "domain", "") or "").strip().lower()
+            name = str(getattr(site, "name", "") or "").strip()
+            if not domain or domain in seen_domains:
+                continue
+            seen_domains.add(domain)
+            is_public = bool(getattr(site, "public", False))
+            is_render = bool(getattr(site, "render", False))
+            schema = ""
+            if helper is not None:
+                try:
+                    idx = helper.get_indexer(domain)
+                    if isinstance(idx, dict):
+                        schema = str(idx.get("schema") or "").strip()
+                        if not is_public and idx.get("public"):
+                            is_public = True
+                    elif idx is not None:
+                        schema = str(getattr(idx, "schema", "") or "").strip()
+                except Exception:
+                    schema = ""
+
+            schema_low = schema.lower()
+            if is_public:
+                is_nexusphp = False
+                arch_label = "公开站"
+            elif schema_low:
+                is_nexusphp = ("nexus" in schema_low) and ("rabbit" not in schema_low)
+                arch_label = "NexusPHP" if is_nexusphp else schema
+            else:
+                is_nexusphp = not is_render
+                arch_label = "SPA" if is_render else "NexusPHP"
+
+            sites_out.append({
+                "name": name or domain,
+                "domain": domain,
+                "is_public": is_public,
+                "is_nexusphp": is_nexusphp,
+                "arch": arch_label,
+            })
+
+        sites_out.sort(key=lambda s: (0 if s["is_nexusphp"] else 1, s["name"]))
+        return sites_out
+
+    def _load_clean_history_unlocked(self) -> List[Dict[str, Any]]:
+        """读取持久化清理历史列表（调用方需持有 _records_lock）。"""
+        raw = self.get_data("clean_history")
+        if isinstance(raw, list):
+            return [dict(item) for item in raw if isinstance(item, dict)]
         return []
+
+    def _append_clean_history(self, entries: List[Dict[str, Any]]) -> None:
+        """向 clean_history 追加本次真实清理记录（上限 50 条）。"""
+        if not entries:
+            return
+        with self._get_records_lock():
+            history = self._load_clean_history_unlocked()
+            merged = list(entries) + history
+            self.save_data("clean_history", merged[: self._MAX_CLEAN_HISTORY])
+
+    def status_api(self) -> Dict[str, Any]:
+        """返回插件完整运行状态、H&R 监控队列、清理历史与脱敏站点列表。"""
+        last_run = self.get_data("last_run")
+        if not isinstance(last_run, dict):
+            last_run = {}
+        hr_watchlist = self.get_data("hr_watchlist")
+        if isinstance(hr_watchlist, dict):
+            items = list(hr_watchlist.get("items") or [])
+            total = int(hr_watchlist.get("total") or len(items))
+        elif isinstance(hr_watchlist, list):
+            items = list(hr_watchlist)
+            total = len(items)
+        else:
+            items = []
+            total = 0
+
+        with self._get_records_lock():
+            clean_history = self._load_clean_history_unlocked()
+
+        normalized_items: List[Dict[str, Any]] = []
+        for raw_item in items:
+            if not isinstance(raw_item, dict):
+                continue
+            item = dict(raw_item)
+            if not item.get("status_key"):
+                lbl = str(item.get("status_label") or "")
+                clr = str(item.get("status_color") or "")
+                if "站方" in lbl:
+                    item["status_key"] = "site_block"
+                elif clr == "success" or "已达标" in lbl:
+                    item["status_key"] = "ready"
+                elif clr == "error" or "异常" in lbl or "暂停" in lbl:
+                    item["status_key"] = "error"
+                elif "下载中" in lbl:
+                    item["status_key"] = "downloading"
+                elif "豁免" in lbl:
+                    item["status_key"] = "exempt"
+                else:
+                    item["status_key"] = "seeding"
+            if "progress_pct" not in item:
+                item["progress_pct"] = 100 if item["status_key"] in ("ready", "site_block") else 0
+            normalized_items.append(item)
+        items = normalized_items
+
+        site_blocked = sum(1 for it in items if it.get("status_key") == "site_block")
+        ready_count = sum(1 for it in items if it.get("status_key") == "ready")
+        seeding_count = sum(1 for it in items if it.get("status_key") in ("seeding", "downloading", "disabled"))
+        error_count = sum(1 for it in items if it.get("status_key") == "error")
+
+        sites = self._list_safe_mp_sites()
+        verify_domains = list(self._hr_detail_verify_domains)
+        if self._hr_detail_verify_enabled:
+            if not verify_domains or "*" in verify_domains:
+                verify_site_count = len(sites)
+            else:
+                verify_site_count = len(verify_domains)
+        else:
+            verify_site_count = 0
+
+        return {
+            "code": 0,
+            "data": {
+                "version": self.plugin_version,
+                "enabled": bool(self._enabled),
+                "dry_run": bool(self._dry_run),
+                "cron": self._cron,
+                "delay_minutes": self._delay_minutes,
+                "hr_enabled": bool(self._hr_config.enabled),
+                "hr_buffer_hours": self._hr_config.buffer_hours,
+                "hr_default_seed_hours": self._hr_config.default_seed_hours,
+                "hr_detail_verify_enabled": bool(self._hr_detail_verify_enabled),
+                "hr_detail_verify_domains": verify_domains,
+                "hr_site_verify_before_clean": bool(self._hr_site_verify_before_clean),
+                "site_tag_enabled": bool(self._site_tag_enabled),
+                "clean_unused_tags": bool(self._clean_unused_tags),
+                "warnings": list(self._config_warnings),
+                "last_run": last_run,
+                "watchlist": {
+                    "total": total,
+                    "items": items,
+                },
+                "clean_history": clean_history[:30],
+                "stats": {
+                    "protected_total": total,
+                    "seeding_count": seeding_count,
+                    "site_blocked_count": site_blocked,
+                    "ready_count": ready_count,
+                    "error_count": error_count,
+                    "recent_cleaned_count": len(clean_history),
+                    "verify_site_count": verify_site_count,
+                    "last_unused_tags_removed": int(last_run.get("unused_tags_removed") or 0),
+                },
+                "downloaders": self._list_qb_downloaders(),
+                "sites": sites,
+            },
+        }
+
+    def dry_run_api(self) -> Dict[str, Any]:
+        """执行一次模拟演练，返回预计清理候选与保护统计（不写标签、不删任务）。"""
+        lock = self._get_run_lock()
+        if not lock.acquire(blocking=False):
+            return {"code": 1, "msg": "已有清理或演练任务正在运行，请稍后重试"}
+        try:
+            summary, _ = self._run_clean(dry_run=True)
+            preview = list(self.__dict__.get("_last_preview_candidates") or [])
+            watchlist = self.get_data("hr_watchlist") or {"total": 0, "items": []}
+            return {
+                "code": 0,
+                "msg": "模拟演练完成（未修改 qB）",
+                "data": {
+                    "summary": summary,
+                    "candidates": preview,
+                    "candidate_count": len(preview),
+                    "watchlist": watchlist,
+                },
+            }
+        except Exception as err:
+            logger.error(f"QB 自动清理演练接口执行异常：{err}")
+            return {"code": 1, "msg": f"模拟演练失败：{err}"}
+        finally:
+            lock.release()
+
+    def run_now_api(self) -> Dict[str, Any]:
+        """立即执行一次真实清理（仍严格遵守全部 H&R、安全缓冲与站方核验边界）。"""
+        lock = self._get_run_lock()
+        if not lock.acquire(blocking=False):
+            return {"code": 1, "msg": "已有清理或演练任务正在运行，请稍后重试"}
+        try:
+            effective_dry = bool(self._dry_run)
+            summary, deleted = self._run_clean(dry_run=effective_dry)
+            preview = list(self.__dict__.get("_last_preview_candidates") or []) if effective_dry else []
+            return {
+                "code": 0,
+                "msg": (
+                    f"当前为演练模式，预计清理 {len(preview)} 个任务（未执行删除）"
+                    if effective_dry
+                    else f"清理执行完成：安全移除 {len(deleted)} 个任务（源文件已保留）"
+                ),
+                "data": {
+                    "summary": summary,
+                    "dry_run": effective_dry,
+                    "deleted": deleted,
+                    "deleted_count": len(deleted),
+                    "candidates": preview,
+                },
+            }
+        except Exception as err:
+            logger.error(f"QB 自动清理手动执行接口异常：{err}")
+            return {"code": 1, "msg": f"执行清理失败：{err}"}
+        finally:
+            lock.release()
+
+    def refresh_site_cache_api(self) -> Dict[str, Any]:
+        """清空站方 H&R 状态页缓存并触发一次演练复核。"""
+        lock = self._get_run_lock()
+        if not lock.acquire(blocking=False):
+            return {"code": 1, "msg": "已有清理或演练任务正在运行，请稍后重试"}
+        try:
+            self._get_site_verifier().clear_cache()
+            summary, _ = self._run_clean(dry_run=True)
+            watchlist = self.get_data("hr_watchlist") or {"total": 0, "items": []}
+            return {
+                "code": 0,
+                "msg": "已清空站方 H&R 缓存并完成实时复核",
+                "data": {
+                    "summary": summary,
+                    "watchlist": watchlist,
+                },
+            }
+        except Exception as err:
+            logger.error(f"QB 自动清理刷新站方 H&R 缓存异常：{err}")
+            return {"code": 1, "msg": f"刷新站方核验失败：{err}"}
+        finally:
+            lock.release()
 
     def get_service(self) -> Optional[List[Dict[str, Any]]]:
         """注册定时清理服务。"""
@@ -440,28 +744,12 @@ class QBAutoClean(_PluginBase):
         ]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
-        """拼装插件配置页面与默认配置。"""
-        downloader_options: List[Dict[str, str]] = []
-        try:
-            downloader_options = [
-                {'title': str(item.name), 'value': str(item.name)}
-                for item in DownloaderHelper().get_configs().values()
-            ]
-        except Exception as err:
-            logger.error(f"QB 自动清理获取下载器列表失败：{err}")
-        return build_form(downloader_options, warnings=self._config_warnings)
+        """Vue 模式：返回空表单和完整默认配置模型，由远程 Config.vue 渲染。"""
+        return [], dict(DEFAULT_CONFIG)
 
     def get_page(self) -> Optional[List[dict]]:
-        """拼装插件详情页面，展示最近运行摘要与 H&R 做种保护监控。"""
-        if not self._enabled:
-            return None
-        last_run = self.get_data("last_run") or {}
-        if not isinstance(last_run, dict):
-            last_run = {}
-        hr_watchlist = self.get_data("hr_watchlist")
-        if hr_watchlist is None:
-            hr_watchlist = {"total": 0, "items": []}
-        return build_page(last_run, hr_watchlist, warnings=self._config_warnings)
+        """Vue 模式：详情页由远程 Page.vue 组件渲染。"""
+        return []
 
     @eventmanager.register(EventType.DownloadAdded)
     def on_download_added(self, event: Event = None) -> None:
@@ -1026,11 +1314,17 @@ class QBAutoClean(_PluginBase):
 
     def clean(self) -> None:
         """定时服务入口：执行一次清理（静默，仅写日志与运行摘要）。"""
+        lock = self._get_run_lock()
+        if not lock.acquire(blocking=False):
+            logger.info("QB 自动清理：上一轮清理或演练尚未结束，跳过本次定时触发")
+            return
         try:
             summary, deleted = self._run_clean(dry_run=self._dry_run)
             logger.info(f"QB 自动清理执行完成：{summary}；删除 {len(deleted)} 个任务")
         except Exception as err:
             logger.error(f"QB 自动清理执行异常：{err}")
+        finally:
+            lock.release()
 
     @eventmanager.register(EventType.PluginAction)
     def handle_command(self, event: Event = None) -> None:
@@ -1047,11 +1341,27 @@ class QBAutoClean(_PluginBase):
             dry_run = False
         else:
             dry_run = self._dry_run
+        lock = self._get_run_lock()
+        if not lock.acquire(blocking=False):
+            busy_msg = "已有清理或演练任务正在运行，请稍后重试"
+            logger.info(f"QB 自动清理命令跳过：{busy_msg}")
+            channel = event_data.get("channel")
+            userid = event_data.get("user")
+            if channel or userid:
+                self.post_message(
+                    channel=channel,
+                    title="QB 自动清理（预览）" if dry_run else "QB 自动清理",
+                    text=busy_msg,
+                    userid=userid,
+                )
+            return
         try:
             summary, deleted = self._run_clean(dry_run=dry_run)
         except Exception as err:
             logger.error(f"QB 自动清理命令执行异常：{err}")
             summary, deleted = f"执行异常：{err}", []
+        finally:
+            lock.release()
         logger.info(
             f"QB 自动清理命令{'预览' if dry_run else '执行'}完成：{summary}；删除 {len(deleted)} 个任务"
         )
@@ -1104,6 +1414,9 @@ class QBAutoClean(_PluginBase):
         newly_tagged_keys: Set[Tuple[str, str]] = set()
         resolved_site_tag_keys: Set[Tuple[str, str]] = set()
         deleted_entries: List[Tuple[str, str, float]] = []
+        cleaned_history_entries: List[Dict[str, Any]] = []
+        preview_candidates: List[Dict[str, Any]] = []
+        total_unused_cleaned = 0
         healthy_downloaders: Set[str] = set()
         all_healthy = True
 
@@ -1124,6 +1437,9 @@ class QBAutoClean(_PluginBase):
                 one_meta = {"healthy": False}
             parts.append(part)
             deleted.extend(removed)
+            total_unused_cleaned += int(one_meta.get("unused_cleaned") or 0)
+            cleaned_history_entries.extend(one_meta.get("cleaned_entries") or ())
+            preview_candidates.extend(one_meta.get("preview_items") or ())
             if one_meta.get("healthy"):
                 healthy_downloaders.add(name)
                 seen_by_downloader[name] = set(one_meta.get("seen_hashes") or ())
@@ -1151,6 +1467,10 @@ class QBAutoClean(_PluginBase):
             now=now,
         )
 
+        if not dry_run and cleaned_history_entries:
+            self._append_clean_history(cleaned_history_entries)
+        self._last_preview_candidates = preview_candidates if dry_run else []
+
         watchlist.sort(key=lambda item: (item.get("_sort_priority", 9), item.get("_sort_remaining", float("inf"))))
         total_watchlist = len(watchlist)
         clean_watchlist = [
@@ -1164,6 +1484,7 @@ class QBAutoClean(_PluginBase):
             "summary": summary,
             "deleted": deleted,
             "dry_run": dry_run,
+            "unused_tags_removed": total_unused_cleaned,
         })
         self.save_data("hr_watchlist", {
             "total": total_watchlist,
@@ -1271,8 +1592,27 @@ class QBAutoClean(_PluginBase):
                     f"{item['name']}[H&R满期]" if item.get("is_hr") else item["name"]
                     for item in to_delete
                 )
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 if dry_run:
                     dry_candidate_count = len(to_delete)
+                    meta["preview_items"] = [
+                        {
+                            "name": item["name"],
+                            "downloader": name,
+                            "site": (
+                                (item.get("resolved_site_names") or [""])[0]
+                                or (item.get("tracker_hosts") or [""])[0]
+                                or "未知站点"
+                            ),
+                            "is_hr": bool(item.get("is_hr")),
+                            "reason": (
+                                item.get("hr_reason")
+                                if item.get("is_hr")
+                                else f"已完成且超过 {self._delay_minutes} 分钟"
+                            ),
+                        }
+                        for item in to_delete
+                    ]
                     logger.info(
                         f"QB 自动清理[{name}]：演练模式，将删除 {len(to_delete)} 个任务（仅删任务、保留文件）：{name_list}"
                     )
@@ -1292,6 +1632,25 @@ class QBAutoClean(_PluginBase):
                         meta["watchlist"] = [
                             item for item in meta.get("watchlist", [])
                             if item.get("_hash") not in deleted_set
+                        ]
+                        meta["cleaned_entries"] = [
+                            {
+                                "time": now_str,
+                                "name": item["name"],
+                                "downloader": name,
+                                "site": (
+                                    (item.get("resolved_site_names") or [""])[0]
+                                    or (item.get("tracker_hosts") or [""])[0]
+                                    or "未知站点"
+                                ),
+                                "is_hr": bool(item.get("is_hr")),
+                                "reason": (
+                                    item.get("hr_reason")
+                                    if item.get("is_hr")
+                                    else f"非 H&R · 完成超 {self._delay_minutes} 分钟"
+                                ),
+                            }
+                            for item in to_delete
                         ]
                         deleted_names = [item["name"] for item in to_delete]
                         hr_deleted_count = sum(1 for item in to_delete if item.get("is_hr"))
@@ -1336,6 +1695,7 @@ class QBAutoClean(_PluginBase):
                 dry_run=dry_run,
                 recently_added_tags=recently_added_tags,
             )
+        meta["unused_cleaned"] = unused_cleaned
 
         hr_note = f"，H&R保护 {stats['hr_protected']}" if stats["hr_protected"] else ""
         tag_notes: List[str] = []
@@ -1578,7 +1938,12 @@ class QBAutoClean(_PluginBase):
                 "source": "站方核验",
                 "rule": status_label,
                 "progress_text": format_duration(seeding_sec) if seeding_sec is not None else "未知",
+                "seeding_seconds": seeding_sec,
+                "required_seconds": seeding_sec,
+                "remaining_seconds": 0,
+                "progress_pct": 100,
                 "ratio_text": f"{ratio_val:.2f}" if ratio_val is not None else "-",
+                "status_key": "site_block",
                 "status_label": status_label,
                 "status_color": status_color,
                 "reason": check.reason,
@@ -2041,7 +2406,7 @@ class QBAutoClean(_PluginBase):
             ratio_text = "-"
 
         if permanently_excluded:
-            status_label, status_color, priority = "永久豁免", "secondary", 5
+            status_key, status_label, status_color, priority = "exempt", "永久豁免", "secondary", 5
         elif decision.status in (
             "blocked_invalid_rule",
             "blocked_no_seeding_time",
@@ -2050,20 +2415,27 @@ class QBAutoClean(_PluginBase):
             "blocked_site_lookup_failed",
             "blocked_detail_verifying",
         ):
-            status_label, status_color, priority = "保守保护(异常)", "error", 0
+            status_key, status_label, status_color, priority = "error", "保守保护(异常)", "error", 0
         elif decision.status == "blocked_hr_cleanup_disabled":
-            status_label, status_color, priority = "保护中(满期清理已关)", "info", 1
+            status_key, status_label, status_color, priority = "disabled", "保护中(满期清理已关)", "info", 1
         elif decision.status == "blocked_unknown_site":
-            status_label, status_color, priority = "未配规则保护", "warning", 1
+            status_key, status_label, status_color, priority = "seeding", "未配规则保护", "warning", 1
         elif progress < 1:
-            status_label, status_color, priority = f"下载中 {progress * 100:.0f}%", "info", 3
+            status_key, status_label, status_color, priority = "downloading", f"下载中 {progress * 100:.0f}%", "info", 3
         elif not decision.allow_delete and state_lower in PAUSED_STATES:
-            status_label, status_color, priority = "已暂停(未计时)", "error", 0
+            status_key, status_label, status_color, priority = "error", "已暂停(未计时)", "error", 0
         elif not decision.allow_delete:
             rem = format_duration(decision.remaining_seconds)
-            status_label, status_color, priority = f"保护中(剩{rem})", "warning", 2
+            status_key, status_label, status_color, priority = "seeding", f"保护中(剩{rem})", "warning", 2
         else:
-            status_label, status_color, priority = "已达标(待清理)", "success", 4
+            status_key, status_label, status_color, priority = "ready", "已达标(待清理)", "success", 4
+
+        if decision.seeding_seconds is not None and decision.required_seeding_seconds and decision.required_seeding_seconds > 0:
+            progress_pct = min(100, max(0, int(round((decision.seeding_seconds / decision.required_seeding_seconds) * 100))))
+        elif status_key == "ready":
+            progress_pct = 100
+        else:
+            progress_pct = 0
 
         return {
             "_hash": torrent_hash,
@@ -2074,7 +2446,12 @@ class QBAutoClean(_PluginBase):
             "source": "/".join(decision.sources) or "H&R",
             "rule": decision.rule_label,
             "progress_text": progress_text,
+            "seeding_seconds": decision.seeding_seconds,
+            "required_seconds": decision.required_seeding_seconds,
+            "remaining_seconds": decision.remaining_seconds,
+            "progress_pct": progress_pct,
             "ratio_text": ratio_text,
+            "status_key": status_key,
             "status_label": status_label,
             "status_color": status_color,
             "reason": decision.reason,

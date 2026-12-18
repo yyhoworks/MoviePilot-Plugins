@@ -501,7 +501,12 @@ class TestCodexSecurityRegressions:
         assert wl["items"][0]["name"] == "MissingSeed.HR"
         assert wl["items"][1]["name"] == "StillSeeding.HR"
 
-        page = plugin.get_page()
+        st = plugin.status_api()
+        assert st["data"]["watchlist"]["total"] == 57
+        assert len(st["data"]["watchlist"]["items"]) == 50
+
+        import qbautoclean_pkg.views as views_mod
+        page = views_mod.build_page(plugin.get_data("last_run") or {}, wl)
         card = next(c for c in page if c["component"] == "VCard")
         title_text = card["content"][0]["text"]
         assert "共 57 个任务，展示前 50 条" in title_text
@@ -608,15 +613,49 @@ class TestSafetyAndUpgradeCompatibility:
         assert len(client.torrents) == 2
         assert "预览" in plugin.sent_messages[0]["title"]
 
+        assert plugin.get_render_mode() == ("vue", "dist/assets")
         form, default_cfg = plugin.get_form()
-        assert form[0]["component"] == "VForm"
+        assert form == []
         assert default_cfg["hr_enabled"] is True
         page = plugin.get_page()
-        assert page is not None
-        assert any(c["component"] == "VCard" for c in page)
+        assert page == []
+
+        api_paths = {item["path"] for item in plugin.get_api()}
+        assert {"/status", "/dry_run", "/run_now", "/refresh_site_cache"}.issubset(api_paths)
+
+        # 验证 /status 与 /dry_run 接口不删任务且返回完整结构化数据
+        st_before = plugin.status_api()
+        assert st_before["code"] == 0
+        assert st_before["data"]["watchlist"]["total"] >= 1
+        assert st_before["data"]["watchlist"]["items"][0]["progress_pct"] >= 0
+
+        dry_res = plugin.dry_run_api()
+        assert dry_res["code"] == 0
+        assert dry_res["data"]["candidate_count"] == 1
+        assert dry_res["data"]["candidates"][0]["name"] == "Cmd.Normal"
+        assert len(client.torrents) == 2
 
         plugin.handle_command(FakeEvent({"action": "qbautoclean", "arg_str": "run", "channel": "tg", "user": "u1"}))
         assert [t.hash for t in client.torrents] == ["cmd1"]
+
+        # 真实清理应落盘 clean_history，演练不写
+        st_after = plugin.status_api()
+        assert st_after["data"]["clean_history"][0]["name"] == "Cmd.Normal"
+
+        # 刷新站方缓存接口返回正常且不删除保护中任务
+        ref_res = plugin.refresh_site_cache_api()
+        assert ref_res["code"] == 0
+        assert [t.hash for t in client.torrents] == ["cmd1"]
+
+        # P1 回归：共享 _run_lock 持有期间 /qbclean 命令必须跳过而不并发重叠
+        assert plugin._get_run_lock().acquire(blocking=False) is True
+        try:
+            prev_msgs = len(plugin.sent_messages)
+            plugin.handle_command(FakeEvent({"action": "qbautoclean", "arg_str": "run", "channel": "tg", "user": "u1"}))
+            assert len(plugin.sent_messages) == prev_msgs + 1
+            assert "正在运行" in plugin.sent_messages[-1]["text"]
+        finally:
+            plugin._get_run_lock().release()
 
 
 class TestSiteTaggingAndUnusedTags:

@@ -1,5 +1,29 @@
 ---
 
+# QB 任务管家（QBAutoClean）v1.4.0 Vue 3 联邦工作台（方案 A 清爽原生风）（2026-12-18）
+
+## 背景
+
+旧版声明式 `VForm`/`VTable` 将 10 个开关与 16 个输入框平铺堆砌，配置 24+ 核验站点域名与多行 H&R 规则全靠手敲字符串，且详情页缺少一键演练预览、立即清理、站方复核与可视化做种进度条。经用户选定 **方案 A（清爽原生工作台）**，本轮升级为 MoviePilot v3 Vue 3 联邦前端并补齐后端操作 API。
+
+## 本轮更新
+
+- **MoviePilot v3 Vue 3 联邦前端（`plugins.v3/qbautoclean/src/` + `dist/assets/`）**：
+  - `Page.vue`：顶部状态栏 + 3 个高频操作按钮（「核验站方 H&R」「模拟演练预览弹窗」「立即执行清理」）+ 三段式页签（「监控总览 / H&R 与站点规则 / 基础清理与标签」）+ 自适应 MP3 亮/暗主题。监控总览含 4 项 KPI、带做种进度条与点击展开判定说明的 H&R 守护队列、以及真实清理历史表。
+  - `Config.vue`：同时支持 MP3 独立设置弹窗（交由宿主 `emit('save')` 持久化）与监控页内嵌模式（直调 `PUT /api/v1/plugin/QBAutoClean` 并回读确认）；新增 **可视化站点点选矩阵**（自动按 MP3 索引器 schema 区分 NexusPHP 站与非 NexusPHP/公开站，支持搜索、「一键全选 NexusPHP 站」、显式通配符 `*` 提示与自定义域名追加）和 **结构化站点 H&R 规则行编辑器**（保留注释与异常行提示）。
+  - `config_helpers.js` / `api_helpers.js`：实现 25 项配置字段与 `hr_site_rules` 文本的双向无损解析与序列化。
+- **后端插件 API 与并发安全（`__init__.py`）**：
+  - 声明 `get_render_mode() -> ("vue", "dist/assets")`，注册 4 个鉴权接口：`/status`、`/dry_run`、`/run_now`、`/refresh_site_cache`；`/status` 仅输出脱敏站点元数据（严禁返回 Cookie/Token/UA/RSS）并兼容旧版监控记录的 `status_key` 自动补齐；新增真实清理历史 `clean_history`（上限 50 条，演练不写入）。
+  - 引入原子初始化的共享 `_run_lock`，串行保护定时 `clean()`、`/qbclean` 命令与手动 API 操作，杜绝并发重叠。
+
+## 验证
+
+- `npm test`（`node --test tests/frontend_helpers.test.mjs`）：**4/4 通过**；`npm run build`（Vite 6 联邦构建）：1s 内干净产出精简 `dist/assets/`（~70 KB，无冗余 Vuetify 样式包）。
+- `python -m py_compile __init__.py hr_rules.py site_verify.py views.py` 与 `python -m pytest -v`：**61 条 Python 用例全绿**（含 4 个新 API 与并发锁回归断言）。
+- NAS `moviepilot-v3` 容器热同步实测：`form`/`page` 均返回 `render_mode="vue"`，`/status` 与 `/dry_run` HTTP 200 并准确返回 30 个脱敏站点分类与在播 H&R 保护进度；Codex 只读审查 0 P0、3 项改进（1 P1 + 2 P2）已全部闭环修复。
+
+---
+
 # QB 任务管家（QBAutoClean）v1.3.1 兼容无参 hnr.php 动态导航发现（2026-12-18）
 
 ## 本轮更新
